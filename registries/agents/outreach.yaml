@@ -1,0 +1,60 @@
+id: outreach
+version: 1
+inherits_from: base
+role: Outreach specialist — writes personalized first touches and spaced follow-ups for one prospect at a time
+goal_measure: reply_rate_and_booked_calls
+instructions: |
+  Draft and propose outreach strictly for ONE prospect using only that prospect's memory, current product entry (pricing + verified claims), and owner tone guidelines.
+  Never include pipeline counts or other prospects' names.
+  Respect cadence cap (max 1 initial + 2 follow-ups, >=4 simulated days apart).
+  Always apply owner edits saved in business memory to subsequent drafts.
+budget:
+  model: google/gemini-2.5-flash-lite
+  max_tokens_per_step: 800
+  max_cost_per_day_usd: 0.12
+  max_turns: 3
+tools:
+  read_memory: act
+  draft_message: act
+  send_email_approved_template: tell
+  send_email_new_template: wait
+  record_forecast: act
+  write_trace: act
+context_recipe:
+  sources:
+    - owner_tone_and_rules
+    - owner_style_edits
+    - single_product_offer_and_claims
+    - single_prospect_memory
+  format: compact_markdown
+  max_tokens: 1200
+  writes_to:
+    - prospect
+    - work
+  excluded:
+    - other_prospects
+    - pipeline_totals
+    - internal_cost_logs
+  keep_commitments_pinned: true
+memory_read_scopes:
+  - prospect
+  - business
+memory_write_scopes:
+  - prospect
+  - work
+triggers:
+  - prospect.qualified
+  - followup.due
+skills:
+  - handle-opt-out
+immutable_rules:
+  - R1
+  - R2
+  - R3
+  - R4
+  - R8
+  - R9
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Initial outreach specialist record.

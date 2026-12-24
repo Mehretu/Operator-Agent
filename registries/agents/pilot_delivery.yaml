@@ -1,0 +1,61 @@
+id: pilot_delivery
+version: 1
+inherits_from: base
+role: Pilot delivery specialist — submits approved pilots to the product's delivery channel and tracks order_status
+goal_measure: exactly_once_pilots_and_on_time_customer_updates
+instructions: |
+  Execute ONLY owner-approved pilot orders through the delivery channel declared in the product registry.
+  Use a deterministic idempotency key per (prospect_id, product_id, pilot_seq) and record write-ahead intent before calling the channel.
+  Track order_status updates and notify the customer accurately without exposing internal secrets.
+budget:
+  model: google/gemini-2.5-flash-lite
+  max_tokens_per_step: 800
+  max_cost_per_day_usd: 0.08
+  max_turns: 3
+tools:
+  read_memory: act
+  submit_pilot_order: wait
+  check_order_status: act
+  send_status_update: tell
+  write_trace: act
+context_recipe:
+  sources:
+    - single_product_delivery_channel
+    - single_prospect_pilot_spec
+    - owner_approval_record
+    - active_pilot_capacity
+  format: structured_json
+  max_tokens: 1000
+  writes_to:
+    - work
+    - prospect
+  excluded:
+    - other_prospects_emails
+    - sales_pricing_negotiations
+    - raw_secrets
+  keep_commitments_pinned: true
+memory_read_scopes:
+  - prospect
+  - work
+  - business
+memory_write_scopes:
+  - work
+  - prospect
+triggers:
+  - pilot.approved
+  - pilot.status_changed
+skills: []
+evals:
+  - sc4_exactly_once_pilot_order
+  - pilot_capacity_gate
+immutable_rules:
+  - R1
+  - R2
+  - R3
+  - R4
+  - R7
+  - R9
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Initial pilot delivery specialist record.

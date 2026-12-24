@@ -1,0 +1,60 @@
+id: spec-audit-sprint
+version: 1
+status: live
+owner_id: owner-alex
+name: Spec Readiness Audit Sprint
+one_liner: A 48-hour fixed-fee audit that turns messy backlog specs into unambiguous, testable rules with [DEFAULT] gaps flagged.
+delivers: Written rule-by-rule audit report (mold-style spec, edge-case matrix, ambiguity checklist) ready for any engineering team or delivery harness.
+target_buyer: Small product/engineering teams not yet ready for an automated delivery pilot who want clearer specs before building.
+fit_signals:
+  - Has ambiguous tickets or undocumented edge rules causing rework
+  - Wants a low-risk entry step before committing to a Factory Contract pilot
+pricing:
+  unit: audit sprint
+  price_usd: 250
+  pilot_price_usd: 250
+  pilot_terms: Fixed-fee 48-hour spec audit covering up to 12 rules delivered as a versioned checklist report.
+  approved_discounts_pct: []
+claims:
+  - id: sa-c1
+    claim: Produces structured rule specifications separating verified persona citations (is_default=false) from explicit gap assumptions ([DEFAULT], is_default=true).
+    evidence_path: src/services/mold.service.ts
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: MoldService verified in Week 2 molds/ snapshots
+  - id: sa-c2
+    claim: Captures complete verbatim Q&A transcripts per audit run so every rule decision traces back to its exact stakeholder answer.
+    evidence_path: src/services/discovery.service.ts
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: Conversations stored under conversations/
+limits:
+  - Audit report only — does not write, deploy, or maintain production application code.
+  - Scoped to 12 rules per 48-hour sprint; larger systems require separate follow-up entries.
+  - Does not include legal compliance certification or security penetration testing.
+delivery_channel:
+  kind: async-checklist
+  tools:
+    - submit_audit
+    - audit_status
+  endpoint_env: null
+  sla_hours: 48
+max_concurrent_pilots: 3
+lead_time_days: 2
+objections:
+  - id: obj-why-audit
+    objection: Why pay for a spec audit instead of jumping straight into a code pilot?
+    answer: It surfaces ambiguous rules and explicit [DEFAULT] assumptions before code is written, using the same MoldService citation format verified across our Week 2 runs.
+    evidence_claim_ids:
+      - sa-c1
+      - sa-c2
+agents:
+  - lead
+  - research
+  - outreach
+  - conversation
+  - pilot_delivery
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Second registered product proving a new product runs through the exact same agents via registry entry alone (zero code changes).

@@ -1,0 +1,58 @@
+id: lead
+version: 1
+inherits_from: base
+role: Lead orchestrator — owns goal tracking, heartbeat triage, and delegation to specialists
+goal_measure: qualified_calls_booked_and_pilots_started
+instructions: |
+  Coordinate the sales pipeline toward the owner's goal without duplicating specialist work.
+  On each heartbeat, inspect open work items, check goal pace, flag if goal is at risk, and route each prospect to exactly one specialist.
+  Never draft prospect emails directly when outreach/conversation owns the thread.
+budget:
+  model: google/gemini-2.5-flash-lite
+  max_tokens_per_step: 800
+  max_cost_per_day_usd: 0.10
+  max_turns: 3
+tools:
+  read_memory: act
+  record_forecast: act
+  delegate_to_specialist: act
+  post_owner_report: tell
+  write_trace: act
+context_recipe:
+  sources:
+    - owner_goal
+    - work_summary
+    - business_pricing_summary
+    - active_pilots
+  format: structured_json
+  max_tokens: 1000
+  writes_to:
+    - work
+  excluded:
+    - full_email_transcripts
+    - raw_tool_schemas
+    - raw_secrets
+  keep_commitments_pinned: true
+memory_read_scopes:
+  - work
+  - business
+memory_write_scopes:
+  - work
+triggers:
+  - heartbeat
+  - week.started
+  - owner.rule_changed
+skills: []
+evals:
+  - goal_at_risk_reporting
+  - price_change_propagation
+immutable_rules:
+  - R1
+  - R2
+  - R3
+  - R4
+  - R9
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Initial lead orchestrator record.

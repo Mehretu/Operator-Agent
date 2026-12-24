@@ -1,0 +1,100 @@
+id: delivery-harness
+version: 1
+status: live
+owner_id: owner-alex
+name: Verified Delivery Harness
+one_liner: Turns a written spec into a gated, bot-committed, Blue-Green deployed change over Factory Contract v1.
+delivers: Spec-to-release software changes with independent holdout checks, mutation proof, and zero-downtime Blue-Green cutover.
+target_buyer: Small software teams (5-40 engineers) with a backlog of well-scoped backend/workflow changes and strict auditability needs.
+fit_signals:
+  - Has a recurring backlog of scoped API/policy/integration changes
+  - Values automated tests, audit trails, and bot-attributed commits
+  - Can start with a single fixed-price paid pilot in test/sandbox mode
+pricing:
+  unit: accepted change
+  price_usd: 400
+  pilot_price_usd: 900
+  pilot_terms: Paid 2-change sandbox pilot delivered via Factory Contract v1 within 5 business days.
+  approved_discounts_pct: []
+claims:
+  - id: dh-c1
+    claim: Implements Factory Contract v1 front door with Standard Webhooks HMAC-SHA256 verification, 5-minute replay window, and webhook-id/order_id/request_id idempotency.
+    evidence_path: src/middlewares/webhook-signature.ts
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: Verified by tests/frontdoor.test.ts
+  - id: dh-c2
+    claim: Isolates holdout checks outside the product repo and runs pass^2 idempotency and 2-mutant checks (prompt injection and non-idempotent payout) before deployment.
+    evidence_path: src/services/examiner.service.ts
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: 2/2 mutants caught in ledger/gates/
+  - id: dh-c3
+    claim: Handled 309/309 deliveries with 0 rejections in live Run 01a29017 (score 81) across Blue-Green versions 1.0.0 and 1.1.0 at $0.021655 total delivery LLM cost ($0.000070/delivery).
+    evidence_path: RESULTS.md
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: 309 deliveries, 0 rejected, $0.000070/delivery
+  - id: dh-c4
+    claim: Blocked a faulty v1.1.0 upgrade in Run 01a2916f while keeping v1.0.0 live for all 309 handled deliveries (score 80).
+    evidence_path: ledger/gates/larkspur-pantry-01a2916f_1.1.0.json
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: v1.1.0 blocked; 309/309 served on 1.0.0
+  - id: dh-c5
+    claim: Commits every product release under dedicated bot identity with [issue:ID] [run:ID] [stage:STAGE] tags and auto-generates RELEASES.md from raw ledgers.
+    evidence_path: RELEASES.md
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: 8 verified releases recorded in ledger/releases.jsonl
+  - id: dh-c6
+    claim: Discloses historical failures candidly, including Run 01a28f56 (129/136 rejected prior to pre-gate fixes) and isolated mock-simulator testing vs live practice DB.
+    evidence_path: CLAIMS.md
+    evidence_repo: Harness
+    measured_at: "2026-12-20"
+    verified_metric: Documented in CLAIMS.md gaps 1-9
+limits:
+  - Does not provide formal SMT/Z3 mathematical proof (uses Vitest, pass^2 checks, and 2 planted mutants).
+  - Does not auto-respawn spawned worker-host child processes across mid-shift main-process restarts.
+  - Examiner currently executes holdout suites against an isolated mock simulator rather than seeding live practice tickets.
+  - Capacity is 1 concurrent paid pilot at a time.
+  - Does not support desktop GUI automation, legacy COBOL/mainframe migrations, or HIPAA/SOC2 Type II production certification.
+delivery_channel:
+  kind: factory-contract-v1
+  tools:
+    - describe
+    - submit_order
+    - order_status
+    - deliver
+  endpoint_env: HARNESS_FACTORY_URL
+  sla_hours: 120
+max_concurrent_pilots: 1
+lead_time_days: 5
+objections:
+  - id: obj-review
+    objection: Who checks that the generated code didn't cheat its own tests?
+    answer: An independent Examiner generates holdout checks outside the product repo and blocks bad upgrades — in Run 01a2916f it blocked a failing v1.1.0 while keeping v1.0.0 serving all 309 deliveries.
+    evidence_claim_ids:
+      - dh-c2
+      - dh-c4
+  - id: obj-failures
+    objection: Has this ever failed in real runs?
+    answer: Yes — Run 01a28f56 rejected 129/136 deliveries before we added pre-gate structural checks. After those fixes, Runs 01a29017 and 01a2916f served 309/309 with 0 rejections, and every historical miss is disclosed in CLAIMS.md.
+    evidence_claim_ids:
+      - dh-c3
+      - dh-c6
+  - id: obj-cost
+    objection: Are runtime LLM costs unpredictable?
+    answer: Measured delivery LLM cost in Runs 01a29017 and 01a2916f was $0.000070 per delivery ($0.021655 for 309 deliveries), logged automatically in RESULTS.md.
+    evidence_claim_ids:
+      - dh-c3
+agents:
+  - lead
+  - research
+  - outreach
+  - conversation
+  - pilot_delivery
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Initial Week 3 registration of the Week 2 Verified Delivery Harness.

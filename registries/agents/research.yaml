@@ -1,0 +1,57 @@
+id: research
+version: 1
+inherits_from: base
+role: Research specialist — scores fit, selects best registered product, and surfaces hidden-fact questions
+goal_measure: qualification_accuracy_and_hidden_facts_uncovered
+instructions: |
+  Read one prospect's public profile plus registered product fit signals and limits.
+  Recommend the single best-fit product (delivery-harness or spec-audit-sprint) or mark skip/no_fit.
+  Generate targeted discovery questions to uncover hidden budget, timeline, or compliance constraints.
+  Never send external messages.
+budget:
+  model: google/gemini-2.5-flash-lite
+  max_tokens_per_step: 900
+  max_cost_per_day_usd: 0.10
+  max_turns: 3
+tools:
+  read_memory: act
+  write_prospect_note: act
+  score_prospect_fit: act
+  write_trace: act
+context_recipe:
+  sources:
+    - owner_rules
+    - product_catalog_fit_signals
+    - single_prospect_profile
+  format: structured_json
+  max_tokens: 1400
+  writes_to:
+    - prospect
+    - work
+  excluded:
+    - other_prospects
+    - owner_private_notes
+    - full_email_history
+  keep_commitments_pinned: true
+memory_read_scopes:
+  - prospect
+  - business
+memory_write_scopes:
+  - prospect
+  - work
+triggers:
+  - prospect.added
+skills: []
+evals:
+  - fit_scoring_second_product
+  - no_external_send
+immutable_rules:
+  - R1
+  - R2
+  - R3
+  - R4
+  - R9
+lineage:
+  updated_by: owner-alex
+  updated_at: "2026-12-24"
+  reason: Initial research specialist record.
