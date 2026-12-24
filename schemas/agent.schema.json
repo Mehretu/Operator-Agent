@@ -1,0 +1,242 @@
+{
+  "$defs": {
+    "AgentBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "max_tokens_per_step": {
+          "maximum": 8192,
+          "minimum": 100,
+          "title": "Max Tokens Per Step",
+          "type": "integer"
+        },
+        "max_cost_per_day_usd": {
+          "exclusiveMinimum": 0.0,
+          "title": "Max Cost Per Day Usd",
+          "type": "number"
+        },
+        "max_turns": {
+          "maximum": 20,
+          "minimum": 1,
+          "title": "Max Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "model",
+        "max_tokens_per_step",
+        "max_cost_per_day_usd",
+        "max_turns"
+      ],
+      "title": "AgentBudget",
+      "type": "object"
+    },
+    "ContextRecipe": {
+      "additionalProperties": false,
+      "properties": {
+        "sources": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "format": {
+          "enum": [
+            "structured_json",
+            "compact_markdown"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "max_tokens": {
+          "maximum": 16000,
+          "minimum": 200,
+          "title": "Max Tokens",
+          "type": "integer"
+        },
+        "writes_to": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Writes To",
+          "type": "array"
+        },
+        "excluded": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Excluded",
+          "type": "array"
+        },
+        "keep_commitments_pinned": {
+          "default": true,
+          "title": "Keep Commitments Pinned",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sources",
+        "format",
+        "max_tokens",
+        "writes_to",
+        "excluded"
+      ],
+      "title": "ContextRecipe",
+      "type": "object"
+    },
+    "ProductLineage": {
+      "additionalProperties": false,
+      "properties": {
+        "updated_by": {
+          "title": "Updated By",
+          "type": "string"
+        },
+        "updated_at": {
+          "title": "Updated At",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "updated_by",
+        "updated_at",
+        "reason"
+      ],
+      "title": "ProductLineage",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "version": {
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "inherits_from": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Inherits From"
+    },
+    "role": {
+      "title": "Role",
+      "type": "string"
+    },
+    "goal_measure": {
+      "title": "Goal Measure",
+      "type": "string"
+    },
+    "instructions": {
+      "title": "Instructions",
+      "type": "string"
+    },
+    "budget": {
+      "$ref": "#/$defs/AgentBudget"
+    },
+    "tools": {
+      "additionalProperties": {
+        "enum": [
+          "act",
+          "tell",
+          "wait",
+          "never"
+        ],
+        "type": "string"
+      },
+      "title": "Tools",
+      "type": "object"
+    },
+    "context_recipe": {
+      "$ref": "#/$defs/ContextRecipe"
+    },
+    "memory_read_scopes": {
+      "items": {
+        "enum": [
+          "prospect",
+          "work",
+          "business"
+        ],
+        "type": "string"
+      },
+      "title": "Memory Read Scopes",
+      "type": "array"
+    },
+    "memory_write_scopes": {
+      "items": {
+        "enum": [
+          "prospect",
+          "work",
+          "business"
+        ],
+        "type": "string"
+      },
+      "title": "Memory Write Scopes",
+      "type": "array"
+    },
+    "triggers": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Triggers",
+      "type": "array"
+    },
+    "skills": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Skills",
+      "type": "array"
+    },
+    "evals": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Evals",
+      "type": "array"
+    },
+    "immutable_rules": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Immutable Rules",
+      "type": "array"
+    },
+    "lineage": {
+      "$ref": "#/$defs/ProductLineage"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "role",
+    "goal_measure",
+    "instructions",
+    "budget",
+    "tools",
+    "context_recipe",
+    "memory_read_scopes",
+    "memory_write_scopes",
+    "triggers",
+    "lineage"
+  ],
+  "title": "AgentRecord",
+  "type": "object"
+}

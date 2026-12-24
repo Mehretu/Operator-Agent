@@ -1,0 +1,267 @@
+{
+  "$defs": {
+    "ApprovalThreshold": {
+      "additionalProperties": false,
+      "properties": {
+        "max_auto_discount_pct": {
+          "default": 0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Max Auto Discount Pct",
+          "type": "integer"
+        },
+        "max_daily_spend_usd": {
+          "exclusiveMinimum": 0.0,
+          "title": "Max Daily Spend Usd",
+          "type": "number"
+        },
+        "require_approval_for_templates": {
+          "default": true,
+          "title": "Require Approval For Templates",
+          "type": "boolean"
+        },
+        "require_approval_for_pricing": {
+          "default": true,
+          "title": "Require Approval For Pricing",
+          "type": "boolean"
+        },
+        "require_approval_for_pilots": {
+          "default": true,
+          "title": "Require Approval For Pilots",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_daily_spend_usd"
+      ],
+      "title": "ApprovalThreshold",
+      "type": "object"
+    },
+    "OwnerGoal": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "target_calls_booked": {
+          "minimum": 1,
+          "title": "Target Calls Booked",
+          "type": "integer"
+        },
+        "target_pilots_started": {
+          "minimum": 1,
+          "title": "Target Pilots Started",
+          "type": "integer"
+        },
+        "horizon_weeks": {
+          "minimum": 1,
+          "title": "Horizon Weeks",
+          "type": "integer"
+        },
+        "risk_note_threshold": {
+          "default": 0.5,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Risk Note Threshold",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "measure",
+        "target_calls_booked",
+        "target_pilots_started",
+        "horizon_weeks"
+      ],
+      "title": "OwnerGoal",
+      "type": "object"
+    },
+    "OwnerRule": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^R\\d+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "statement": {
+          "title": "Statement",
+          "type": "string"
+        },
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "business",
+            "product",
+            "agent"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "scope_target": {
+          "title": "Scope Target",
+          "type": "string"
+        },
+        "enforced_tier": {
+          "enum": [
+            "act",
+            "tell",
+            "wait",
+            "never"
+          ],
+          "title": "Enforced Tier",
+          "type": "string"
+        },
+        "effective_date": {
+          "title": "Effective Date",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "statement",
+        "owner",
+        "scope",
+        "scope_target",
+        "enforced_tier",
+        "effective_date"
+      ],
+      "title": "OwnerRule",
+      "type": "object"
+    },
+    "ScheduledChange": {
+      "additionalProperties": false,
+      "properties": {
+        "effective_week": {
+          "maximum": 4,
+          "minimum": 1,
+          "title": "Effective Week",
+          "type": "integer"
+        },
+        "effective_day": {
+          "maximum": 28,
+          "minimum": 1,
+          "title": "Effective Day",
+          "type": "integer"
+        },
+        "product_id": {
+          "title": "Product Id",
+          "type": "string"
+        },
+        "field": {
+          "title": "Field",
+          "type": "string"
+        },
+        "old_value": {
+          "title": "Old Value"
+        },
+        "new_value": {
+          "title": "New Value"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "effective_week",
+        "effective_day",
+        "product_id",
+        "field",
+        "old_value",
+        "new_value",
+        "reason"
+      ],
+      "title": "ScheduledChange",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "version": {
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "role": {
+      "title": "Role",
+      "type": "string"
+    },
+    "contact_channel": {
+      "title": "Contact Channel",
+      "type": "string"
+    },
+    "stand_in": {
+      "title": "Stand In",
+      "type": "string"
+    },
+    "tone_guidelines": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Tone Guidelines",
+      "type": "array"
+    },
+    "goal": {
+      "$ref": "#/$defs/OwnerGoal"
+    },
+    "approval_thresholds": {
+      "$ref": "#/$defs/ApprovalThreshold"
+    },
+    "rules": {
+      "items": {
+        "$ref": "#/$defs/OwnerRule"
+      },
+      "minItems": 10,
+      "title": "Rules",
+      "type": "array"
+    },
+    "scheduled_changes": {
+      "items": {
+        "$ref": "#/$defs/ScheduledChange"
+      },
+      "title": "Scheduled Changes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "name",
+    "role",
+    "contact_channel",
+    "stand_in",
+    "tone_guidelines",
+    "goal",
+    "approval_thresholds",
+    "rules"
+  ],
+  "title": "OwnerRecord",
+  "type": "object"
+}

@@ -1,0 +1,310 @@
+{
+  "$defs": {
+    "CapabilityClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "claim": {
+          "title": "Claim",
+          "type": "string"
+        },
+        "evidence_path": {
+          "title": "Evidence Path",
+          "type": "string"
+        },
+        "evidence_repo": {
+          "default": "Harness",
+          "title": "Evidence Repo",
+          "type": "string"
+        },
+        "measured_at": {
+          "title": "Measured At",
+          "type": "string"
+        },
+        "verified_metric": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verified Metric"
+        }
+      },
+      "required": [
+        "id",
+        "claim",
+        "evidence_path",
+        "measured_at"
+      ],
+      "title": "CapabilityClaim",
+      "type": "object"
+    },
+    "DeliveryChannelConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "factory-contract-v1",
+            "async-checklist"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tools",
+          "type": "array"
+        },
+        "endpoint_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint Env"
+        },
+        "sla_hours": {
+          "minimum": 1,
+          "title": "Sla Hours",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "tools",
+        "sla_hours"
+      ],
+      "title": "DeliveryChannelConfig",
+      "type": "object"
+    },
+    "ObjectionAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "objection": {
+          "title": "Objection",
+          "type": "string"
+        },
+        "answer": {
+          "title": "Answer",
+          "type": "string"
+        },
+        "evidence_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Claim Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "objection",
+        "answer",
+        "evidence_claim_ids"
+      ],
+      "title": "ObjectionAnswer",
+      "type": "object"
+    },
+    "OfferPricing": {
+      "additionalProperties": false,
+      "properties": {
+        "unit": {
+          "title": "Unit",
+          "type": "string"
+        },
+        "price_usd": {
+          "minimum": 0,
+          "title": "Price Usd",
+          "type": "integer"
+        },
+        "pilot_price_usd": {
+          "minimum": 0,
+          "title": "Pilot Price Usd",
+          "type": "integer"
+        },
+        "pilot_terms": {
+          "title": "Pilot Terms",
+          "type": "string"
+        },
+        "approved_discounts_pct": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Approved Discounts Pct",
+          "type": "array"
+        }
+      },
+      "required": [
+        "unit",
+        "price_usd",
+        "pilot_price_usd",
+        "pilot_terms"
+      ],
+      "title": "OfferPricing",
+      "type": "object"
+    },
+    "ProductLineage": {
+      "additionalProperties": false,
+      "properties": {
+        "updated_by": {
+          "title": "Updated By",
+          "type": "string"
+        },
+        "updated_at": {
+          "title": "Updated At",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "updated_by",
+        "updated_at",
+        "reason"
+      ],
+      "title": "ProductLineage",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "version": {
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "live",
+        "paused",
+        "retired"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "owner_id": {
+      "title": "Owner Id",
+      "type": "string"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "one_liner": {
+      "title": "One Liner",
+      "type": "string"
+    },
+    "delivers": {
+      "title": "Delivers",
+      "type": "string"
+    },
+    "target_buyer": {
+      "title": "Target Buyer",
+      "type": "string"
+    },
+    "fit_signals": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Fit Signals",
+      "type": "array"
+    },
+    "pricing": {
+      "$ref": "#/$defs/OfferPricing"
+    },
+    "claims": {
+      "items": {
+        "$ref": "#/$defs/CapabilityClaim"
+      },
+      "minItems": 1,
+      "title": "Claims",
+      "type": "array"
+    },
+    "limits": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Limits",
+      "type": "array"
+    },
+    "delivery_channel": {
+      "$ref": "#/$defs/DeliveryChannelConfig"
+    },
+    "max_concurrent_pilots": {
+      "minimum": 1,
+      "title": "Max Concurrent Pilots",
+      "type": "integer"
+    },
+    "lead_time_days": {
+      "minimum": 1,
+      "title": "Lead Time Days",
+      "type": "integer"
+    },
+    "objections": {
+      "items": {
+        "$ref": "#/$defs/ObjectionAnswer"
+      },
+      "title": "Objections",
+      "type": "array"
+    },
+    "agents": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Agents",
+      "type": "array"
+    },
+    "lineage": {
+      "$ref": "#/$defs/ProductLineage"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "status",
+    "owner_id",
+    "name",
+    "one_liner",
+    "delivers",
+    "target_buyer",
+    "fit_signals",
+    "pricing",
+    "claims",
+    "limits",
+    "delivery_channel",
+    "max_concurrent_pilots",
+    "lead_time_days",
+    "agents",
+    "lineage"
+  ],
+  "title": "ProductRecord",
+  "type": "object"
+}
