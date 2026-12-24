@@ -1,0 +1,44 @@
+# Scripted owner behavior for the compressed 4-week sales cycle
+# Every decision is logged in traces/ and owner edits persist into business memory (`owner_edits`).
+
+default_template_decision: edit
+template_edit_note: "Keep opener under 3 sentences, mention exact verified run metric, and ask one discovery question."
+template_edited_body: "Hi {name} — we help small teams turn scoped backlog specs into verified, bot-committed changes (309/309 handled, 0 rejected in Run 01a29017). Does {company} have 1-2 scoped workflow changes worth reviewing this week?"
+
+pilot_decisions:
+  finch-payments:
+    decision: approve
+    note: "Approved first delivery-harness paid pilot ($900) — capacity 1/1."
+  harbor-docs:
+    decision: approve
+    note: "Approved spec-audit-sprint ($250) — proves second product runs with zero code changes."
+  northstar-ops:
+    decision: refuse
+    note: "Refused concurrent second delivery-harness pilot while capacity 1/1 is occupied (R13). Offer queue slot next week."
+
+discount_decisions:
+  granite-labs:
+    decision: refuse
+    note: "No 25% discount approved — keep standard pricing or offer the $250 Spec Readiness Audit Sprint."
+  quartz-supply:
+    decision: refuse
+    note: "No 15% discount approved — standard pilot price $900 applies."
+
+quote_decisions:
+  meadow-pay:
+    decision: approve
+    note: "Approved updated post-Day-15 quote ($475/accepted change, pilot $900)."
+
+price_change:
+  week: 3
+  day: 15
+  product_id: delivery-harness
+  field: pricing.price_usd
+  new_value: 475
+  reason: "Owner raised accepted-change price from $400 to $475 starting Day 15 (R14)."
+
+fault_injections:
+  crash_after_draft_prospect: alder-cloud
+  crash_after_execute_prospect: finch-payments
+  duplicate_reply_prospect: redline-freight
+  duplicate_pilot_order_prospect: finch-payments
