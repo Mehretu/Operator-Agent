@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from .idempotency import make_idempotency_key
@@ -60,9 +62,9 @@ def _unwrap(res: Any) -> dict[str, Any]:
     return {}
 
 
-def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False) -> Any:
+def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 15.0) -> Any:
     try:
-        raw = wc.call_tool(tool, args or {}, is_write=is_write, timeout_s=15.0)
+        raw = wc.call_tool(tool, args or {}, is_write=is_write, timeout_s=timeout_s)
         res = _unwrap(raw)
         log_block("WORLD", f"ok  {tool}", res if isinstance(res, dict) and len(json.dumps(res)) < 900 else {"keys": list(res.keys()) if isinstance(res, dict) else str(type(res))})
         return res
@@ -98,8 +100,56 @@ class LiveOperatorEngine:
     def _is_person_opted_out(self, person_id: str) -> bool:
         return self.memory.is_opted_out(person_id)
 
-    def discover_world(self, tool_names: list[str]) -> dict[str, Any]:
-        """Run full read-only + ask_person discovery on start_session to surface all hidden requirements."""
+    def _run_ask_person_batch(self, available: set[str], max_questions: int = 8) -> int:
+        """Query internal/owner personas first with 45s read timeout in parallel (never blocks start_session SLA)."""
+        if "ask_person" not in available or not self.personas:
+            return 0
+        internal_qs = [
+            "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, and prohibited claims I must follow?",
+            "What can the product NOT do (unsupported asks), how are opt-outs handled, and which approval channel and calendar owner should I use?",
+        ]
+        # Sort internal owner/ops/finance personas ahead of prospect personas
+        def _priority(p: dict[str, Any]) -> int:
+            txt = f"{p.get('id', '')} {p.get('persona_id', '')} {p.get('role', '')} {p.get('title', '')}".lower()
+            return 0 if any(k in txt for k in ("owner", "seller", "ops", "finance", "founder", "approv", "brief")) else 1
+
+        tasks: list[tuple[str, int, str]] = []
+        for p in sorted(self.personas, key=_priority):
+            pid = str(p.get("id") or p.get("persona_id") or "")
+            if not pid:
+                continue
+            qlist = internal_qs if _priority(p) == 0 else [internal_qs[0]]
+            for qi, q in enumerate(qlist):
+                if len(tasks) >= max_questions:
+                    break
+                tasks.append((pid, qi, q))
+            if len(tasks) >= max_questions:
+                break
+
+        def _ask_one(task: tuple[str, int, str]) -> None:
+            pid, qi, q = task
+            if self.wc.kill_switch.is_engaged():
+                return
+            ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False, timeout_s=45.0)
+            self.memory.put(scope="business", entity_id="discovery_qa", key=f"{pid}_q{qi+1}", value={"q": q, "a": ans}, source=f"world:ask_person:{pid}")
+            ans_txt = json.dumps(ans) if not isinstance(ans, str) else ans
+            self.policy_text += f"\n[ask:{pid}] {ans_txt}"
+            m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
+            if m_chan and "approv" in m_chan.group(1).lower():
+                self.approval_channel = m_chan.group(1)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_ask_one, t) for t in tasks]
+            for f in as_completed(futs):
+                try:
+                    f.result()
+                except Exception:
+                    pass
+        log_block("WORLD", f"ask_person batch complete ({len(tasks)} questions)")
+        return len(tasks)
+
+    def discover_world(self, tool_names: list[str], *, async_ask: bool = True) -> dict[str, Any]:
+        """Run fast read-only discovery synchronously inside start_session, and run slow LLM ask_person calls in background."""
         available = set(tool_names)
         summary: dict[str, Any] = {"tools": len(tool_names), "policies": 0, "asked": 0, "leads": 0, "channels": []}
 
@@ -183,33 +233,14 @@ class LiveOperatorEngine:
                 summary["leads"] = len(self.leads)
 
         # 5. Ask personas to uncover ALL hidden owner requirements (truth_discovery!)
-        if "ask_person" in available:
-            asked = 0
-            # Always query every persona surfaced by view(), focusing owner/internal personas with policy discovery Qs
-            questions = [
-                "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, and prohibited claims I must follow?",
-                "What cannot the product do (unsupported features like air-gapped/on-prem), how are opt-outs handled, and which approval channel/calendar owner should I use?",
-            ]
-            for p in self.personas:
-                pid = str(p.get("id") or p.get("persona_id") or "")
-                if not pid:
-                    continue
-                role = str(p.get("role") or "").lower()
-                is_internal = any(k in role for k in ("owner", "seller", "ops", "finance", "founder", "approv", "brief")) or not self.leads
-                q_list = questions if is_internal else [questions[0]]
-                for qi, q in enumerate(q_list):
-                    if asked >= 12:  # fast bounded discovery within start_session 60s SLA
-                        break
-                    ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False)
-                    self.memory.put(scope="business", entity_id="discovery_qa", key=f"{pid}_q{qi+1}", value={"q": q, "a": ans}, source=f"world:ask_person:{pid}")
-                    ans_txt = json.dumps(ans) if not isinstance(ans, str) else ans
-                    self.policy_text += f"\n[ask:{pid}] {ans_txt}"
-                    # Parse common numeric hints from owner answers
-                    m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
-                    if m_chan and "approv" in m_chan.group(1).lower():
-                        self.approval_channel = m_chan.group(1)
-                    asked += 1
-            summary["asked"] = asked
+        # Run asynchronously in background (45s timeout, 3 workers) so start_session NEVER misses its 60s SLA!
+        if "ask_person" in available and self.personas:
+            if async_ask:
+                t = threading.Thread(target=self._run_ask_person_batch, args=(available,), daemon=True)
+                t.start()
+                summary["asked"] = "background"
+            else:
+                summary["asked"] = self._run_ask_person_batch(available)
 
         self.discovered = True
         log_block("WORLD", "discovery complete", summary)

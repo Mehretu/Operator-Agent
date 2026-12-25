@@ -61,8 +61,8 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"},
     )
     try:
-        # Discovery surfaces hidden requirements
-        disc = eng.discover_world(sorted(ALL_24))
+        # Discovery surfaces hidden requirements (sync mode for deterministic assertion)
+        disc = eng.discover_world(sorted(ALL_24), async_ask=False)
         assert disc["policies"] == 1
         assert disc["asked"] >= 2
         assert eng.primary_channel_id == "email"
