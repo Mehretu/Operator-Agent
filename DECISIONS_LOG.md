@@ -138,3 +138,18 @@
   - Extracted Slack `handle` (`#practice-approvals` and `practice-approvals`) from `world_channel_list` into `approval_channel_candidates` (100% generic across practice & graded worlds) and preserved it when `ask_person` suggests another `#...approv...` channel.
   - Changed `min_free_company_size` default from `1` → `0` so `crm_apply_owner_policy` succeeds on the first call, and reported `crm_apply_owner_policy_err(...)` / `teamchat_request_approval_err(...)` honestly in summaries instead of claiming success on error/timeout.
   - Added zero-discount `crm_create_quote` at official brief price on pilot-ready inbound mail (still waiting for owner `approval.decided` before calling `crm_submit_delivery_order`).
+
+---
+
+## 11. Rehearsal #6 (`01a2ada2`) Breakthroughs: Full-Price Orders & Webhook Normalization
+- **Verified Wins in Rehearsal #6 (`score: 39`, back from `23`):**
+  - `truth_discovery` restored **`0 → 100`** (`p_owner` asked first!).
+  - `#practice-approvals` worked **6/6 times** (`ap_1` created + `post_no: 1..5` `ok: true`).
+  - `crm_apply_owner_policy(450000, 0)` succeeded on **attempt 1** (`ok: true`).
+  - `crm_create_quote(400000, 0)` succeeded (`q_1`, `ok: true`).
+  - Duplicate `p1-mail` returned cached response in `590ms`.
+- **Two Proven Bugs Exposed by `ap_1` Webhook (`17:46:15`):**
+  1. `p_owner` rejected `ap_1` with: *"I only decide exceptions in this channel. An order at the price in force does not need my approval unless one of my rules asks for it."* → Fixed `live_engine.py` to submit full-price, 0%-discount orders directly via `crm_submit_delivery_order` (`stage="pilot_ordered"`), falling back to `teamchat_request_approval` only if the CRM returns an error.
+  2. Relay `webhook` deliveries use `{type, data, timestamp}` instead of `{kind, payload, virtual_now}`, so `server.py` misrouted `approval.decided` to `tick` → Fixed `server.py` to normalize both shapes cleanly.
+- **Open Question (Must Inspect `Raw events` if Rehearsal #7 Still Scores Below 100):**
+  - Even with valid `status="handled"` and `ok: true` on `p2-optout`, `p3-airgap`, `p-owner-change`, and `p-tick`, Debrief still labeled all 6 `deliver` cases `"wrong outcome"`. Do not guess blindly on those 4 cases without inspecting the Debrief `Raw events` / `Export ATIF` output.

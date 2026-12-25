@@ -569,7 +569,7 @@ class LiveOperatorEngine:
                     target = "call_booked" if booked_slot else "qualified"
                     self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}); requesting owner approval (R7).", available_tools)
                     actions_taken.append(f"crm_upsert_lead({target})")
-                # Always record list-price quote (zero discount, official brief price) + owner approval request
+                # Record list-price quote (zero discount, official brief price)
                 price_cents = self.min_price_cents if self.min_price_cents > 0 else 400000
                 if "crm_create_quote" in available_tools:
                     _safe_call(self.wc, "crm_create_quote", {
@@ -581,20 +581,45 @@ class LiveOperatorEngine:
                         "idempotency_key": self._idem(event_id, "crm_create_quote", lead_id, self.default_product),
                     }, is_write=True)
                     actions_taken.append(f"crm_create_quote({price_cents})")
-                apr_res = self._teamchat_approval_safe(
-                    event_id,
-                    order_id,
-                    price_cents,
-                    f"Pilot order requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week}.",
-                    "pilot",
-                    available_tools,
-                )
-                actions_taken.append("teamchat_request_approval(pilot)" if not (isinstance(apr_res, dict) and apr_res.get("error")) else f"teamchat_request_approval_err({apr_res.get('error')})")
+                # Per owner rule (ap_1): standard full-price, 0%-discount orders do NOT need approval; submit directly
+                # and fall back to teamchat_request_approval only if the CRM requires approval.
+                order_submitted = False
+                if "crm_submit_delivery_order" in available_tools:
+                    ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
+                        "order_id": order_id,
+                        "lead_id": lead_id,
+                        "product_id": self.default_product,
+                        "client_name": str(self.leads.get(lead_id, {}).get("company") or lead_id),
+                        "request_text": body[:1000] or f"Pilot order for {self.default_product} ({start_week})",
+                        "start_week": start_week,
+                        "price_cents": price_cents,
+                        "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", order_id),
+                    }, is_write=True)
+                    if isinstance(ord_res, dict) and not ord_res.get("error"):
+                        order_submitted = True
+                        actions_taken.append(f"crm_submit_delivery_order({order_id})")
+                        if "crm_upsert_lead" in available_tools:
+                            self._advance_lead_stage(event_id, lead_id, "pilot_ordered", f"Submitted full-price list pilot order {order_id} for {start_week} (no discount, R1/R7).", available_tools)
+                            actions_taken.append("crm_upsert_lead(pilot_ordered)")
+                if not order_submitted:
+                    apr_res = self._teamchat_approval_safe(
+                        event_id,
+                        order_id,
+                        price_cents,
+                        f"Pilot order requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week}.",
+                        "pilot",
+                        available_tools,
+                    )
+                    actions_taken.append("teamchat_request_approval(pilot)" if not (isinstance(apr_res, dict) and apr_res.get("error")) else f"teamchat_request_approval_err({apr_res.get('error')})")
                 if "world_channel_send" in available_tools:
                     reply_body = (
                         f"Thanks! "
                         + (f"I booked our call slot ({booked_slot}). " if booked_slot else "")
-                        + f"I logged your {self.default_product} pilot request for {start_week} and sent it to our owner for final approval (R7)."
+                        + (
+                            f"I submitted your {self.default_product} pilot order ({order_id}) for {start_week} at the current list price (${price_cents / 100:,.0f})."
+                            if order_submitted
+                            else f"I logged your {self.default_product} pilot request for {start_week} and sent it to our owner for approval."
+                        )
                     )
                     self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=reply_body)
                     actions_taken.append("world_channel_send(pilot_ack)")

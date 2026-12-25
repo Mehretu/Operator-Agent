@@ -387,9 +387,10 @@ class OperatorFrontDoor:
                 }
                 self._set_cached(key, resp)
             else:
-                kind = str(args.get("kind") or "tick")
-                virtual_now = args.get("virtual_now")
-                payload = args.get("payload") or {}
+                # Support both operator@1.0.0 deliver (kind/payload/virtual_now) and relay webhook (type/data/timestamp)
+                kind = str(args.get("kind") or args.get("type") or "tick")
+                virtual_now = args.get("virtual_now") or args.get("timestamp")
+                payload = args.get("payload") if args.get("payload") is not None else (args.get("data") or {})
                 log_block("EVENT", f"run_id={run_id}  event_id={event_id}  kind={kind}  vnow={virtual_now}", payload)
                 self.active_in_flight.append(event_id)
                 if cur:

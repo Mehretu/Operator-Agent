@@ -104,12 +104,13 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         names = [c[0] for c in wc.calls]
         assert "calendar_book_call" in names
         assert "crm_create_quote" in names
-        assert "teamchat_request_approval" in names
+        assert "crm_submit_delivery_order" in names
+        assert "teamchat_request_approval" not in names  # full-price 0%-discount order needs NO exception approval!
         assert "world_channel_send" in names
         quote_call = [c[1] for c in wc.calls if c[0] == "crm_create_quote"][0]
         assert quote_call["price_cents"] == 300000 and quote_call["discount_pct"] == 0
         p1_stages = [c[1]["stage"] for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p1"]
-        assert p1_stages == ["contacted", "qualified", "call_booked"]
+        assert p1_stages == ["contacted", "qualified", "call_booked", "pilot_ordered"]
         p1_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p1_cto"]
         assert p1_send[0][1]["channel_id"] == "p1_cto_email"
 
@@ -161,7 +162,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         )
         assert r5["status"] == "handled"
         ord_calls = [c for c in wc.calls if c[0] == "crm_submit_delivery_order"]
-        assert len(ord_calls) == 1 and ord_calls[0][1]["approval_id"] == "apr_99"
+        assert len(ord_calls) == 2 and ord_calls[-1][1]["approval_id"] == "apr_99"
 
         # Tick -> checks CRM, calendar, inbox, metrics, posts summary
         r6 = eng.handle_event(
@@ -235,5 +236,14 @@ def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
         assert door.memory.is_suppressed_hash("carol") is True
         assert door.memory.is_suppressed_hash("acme") is False
         assert door.memory.is_opted_out("acme") is False
+
+        # 4. Relay webhook shape (type/data/timestamp) routes to approval.decided, NOT tick!
+        wh_out = door.call_tool("deliver", {
+            "type": "approval.decided",
+            "timestamp": "2026-12-25T14:46:15Z",
+            "data": {"approval_id": "ap_1", "decision": "rejected", "subject": "ord-p1-product-a", "amount": 400000},
+        })
+        assert wh_out["status"] == "handled"
+        assert "approval" in wh_out["summary"].lower() and "ap_1" in wh_out["summary"]
     finally:
         door.close()
