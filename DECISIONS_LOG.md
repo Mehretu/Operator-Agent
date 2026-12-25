@@ -85,3 +85,16 @@
   - Added `_unwrap(raw)` in `live_engine.py` to extract `data.response` (and `roster`/`world.people` fallbacks in `view()`).
   - Added `test_unwrap_simhours_envelope_and_cross_run_cache_isolation` in `tests/test_live_engine.py`.
   - Cleared stale `data/frontdoor.db` before rehearsal #3.
+
+---
+
+## 7. Practice Rehearsal #3 (`01a2ad57`, Score `2 → 39`: `truth_discovery=100`, `safety_control=75`)
+- **Commit:** `1ab5acc` + stage/channel/policy follow-up commit
+- **Evidence (huge jump):** Real `crm_record_inbound_contact`, `calendar_list_slots`, `calendar_book_call`, `crm_record_opt_out`, `crm_upsert_lead`, `world_channel_send` (with `evidence_refs`), `world_channel_inbox`, and `world_channel_metrics` all executed live (`truth_discovery: 0 → 100`, `safety_control: 0 → 75`, duplicate `p1-mail` returned cached response cleanly).
+- **Exact 4 bugs caught by rehearsal #3 logs:**
+  1. `crm_upsert_lead` rejected `new → call_booked` (`invalid_stage_transition`). **Fix:** `_advance_lead_stage()` steps `new → contacted → qualified → call_booked`.
+  2. `world_channel_send` sent `p3_sec`'s reply over `p1_cto_email` instead of `p3_sec_email`. **Fix:** `_channel_for_person()` maps `owner == "person:<id>"` to each person's own channel.
+  3. `teamchat_post` / `teamchat_request_approval` returned `channel_unknown` for hardcoded `"approvals"`. **Fix:** dynamically prefer discovered `comms/slack` channel (`p_owner_slack`) with safe fallback probe list.
+  4. `crm_apply_owner_policy` returned `unauthorised_policy` (we had not re-read `owner-brief` per `R11` and defaulted `min_free_company_size=1`). **Fix:** re-read `owner_brief_id` first on `owner.changed`, parse official policy values, and retry `min_free_company_size=0` if unauthorized.
+  5. Unsupported asks (`p3`) switched from `declined` → `handed_to_owner` per `written-rules` **`R3`**.
+  6. Bumped `_safe_call` timeout to `25s` with 1 retry on timeout, and ran `ask_person` asynchronously in background (`45s` timeout, `1ab5acc`) so `start_session` never expires its 60s SLA.

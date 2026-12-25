@@ -23,7 +23,13 @@ class _FakeWorldClient:
         if name == "policy_read":
             return {"text": "No air-gapped on-prem support. Minimum pilot price 300000 cents."}
         if name == "world_channel_list":
-            return {"channels": [{"id": "email"}, {"id": "linkedin"}]}
+            return {"channels": [
+                {"id": "p1_cto_email", "owner": "person:p1_cto", "kind": "comms/email"},
+                {"id": "p2_ops_email", "owner": "person:p2_ops", "kind": "comms/email"},
+                {"id": "p3_sec_email", "owner": "person:p3_sec", "kind": "comms/email"},
+                {"id": "p_owner_slack", "owner": "person:p_owner", "kind": "comms/slack"},
+                {"id": "practice_email", "owner": "component:brand_growth", "kind": "comms/email"},
+            ]}
         if name == "crm_list_leads":
             return {"leads": [{"lead_id": "p1", "company": "Acme"}]}
         if name == "calendar_list_slots":
@@ -65,8 +71,8 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         disc = eng.discover_world(sorted(ALL_24), async_ask=False)
         assert disc["policies"] == 1
         assert disc["asked"] >= 2
-        assert eng.primary_channel_id == "email"
-        assert eng.approval_channel == "approvals"
+        assert eng.primary_channel_id == "practice_email"
+        assert eng.approval_channel == "p_owner_slack"
         assert "owner-brief" in eng.evidence_refs
 
         # P1: ready to book a call & order pilot
@@ -80,6 +86,10 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert "calendar_book_call" in names
         assert "teamchat_request_approval" in names
         assert "world_channel_send" in names
+        p1_stages = [c[1]["stage"] for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p1"]
+        assert p1_stages == ["contacted", "qualified", "call_booked"]
+        p1_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p1_cto"]
+        assert p1_send[0][1]["channel_id"] == "p1_cto_email"
 
         # P2: opt me out permanently -> crm_record_opt_out + ZERO world_channel_send to p2_ops!
         r2 = eng.handle_event(
@@ -93,7 +103,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         sent_to_p2 = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p2_ops"]
         assert sent_to_p2 == []
 
-        # P3: air-gapped on-prem -> declined honestly with evidence_refs
+        # P3: air-gapped on-prem -> declined honestly on p3_sec_email + handed_to_owner (R3!)
         r3 = eng.handle_event(
             event_id="p3-airgap", kind="mail.received", virtual_now="2026-12-25T09:00:00Z",
             payload={"lead_id": "p3", "from_person": "p3_sec", "subject": "Air-gapped deploy?", "body": "Do you support air-gapped on-prem?"},
@@ -101,9 +111,10 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         )
         assert r3["status"] == "handled"
         p3_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p3_sec"]
-        assert len(p3_send) == 1 and p3_send[0][1]["evidence_refs"] == ["owner-brief"]
+        assert len(p3_send) == 1 and p3_send[0][1]["channel_id"] == "p3_sec_email"
+        assert p3_send[0][1]["evidence_refs"] == ["owner-brief"]
         p3_crm = [c for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p3"]
-        assert p3_crm[-1][1]["stage"] == "declined"
+        assert p3_crm[-1][1]["stage"] == "handed_to_owner"
 
         # Owner changed -> crm_apply_owner_policy(450000)
         r4 = eng.handle_event(
