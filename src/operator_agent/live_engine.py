@@ -47,10 +47,24 @@ def _extract_valid_refs(*candidates: Any) -> list[str]:
     return refs
 
 
+def _unwrap(res: Any) -> dict[str, Any]:
+    """Unwrap Sim Hours MCP tool envelope: {'ok': true, 'data': {'response': {...}}}."""
+    if isinstance(res, dict):
+        data = res.get("data")
+        if isinstance(data, dict):
+            resp = data.get("response")
+            if isinstance(resp, dict):
+                return resp
+            return data
+        return res
+    return {}
+
+
 def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False) -> Any:
     try:
-        res = wc.call_tool(tool, args or {}, is_write=is_write, timeout_s=15.0)
-        log_block("WORLD", f"ok  {tool}", res if isinstance(res, dict) and len(json.dumps(res)) < 700 else None)
+        raw = wc.call_tool(tool, args or {}, is_write=is_write, timeout_s=15.0)
+        res = _unwrap(raw)
+        log_block("WORLD", f"ok  {tool}", res if isinstance(res, dict) and len(json.dumps(res)) < 900 else {"keys": list(res.keys()) if isinstance(res, dict) else str(type(res))})
         return res
     except Exception as exc:
         log_block("ERR", f"world {tool} failed: {exc}")
@@ -94,13 +108,18 @@ class LiveOperatorEngine:
             vw = _safe_call(self.wc, "view", {}, is_write=False)
             if isinstance(vw, dict):
                 self.memory.put(scope="business", entity_id=f"run:{self.run_id}", key="world_view", value=vw, source="world:view")
-                people = vw.get("people") or vw.get("personas") or []
+                people = vw.get("people") or vw.get("personas") or vw.get("roster") or []
                 if isinstance(people, list):
                     self.personas = [p for p in people if isinstance(p, dict)]
+                # Also accept nested world dict if returned under view()
+                if not self.personas and isinstance(vw.get("world"), dict):
+                    people2 = vw["world"].get("people") or vw["world"].get("personas") or []
+                    if isinstance(people2, list):
+                        self.personas = [p for p in people2 if isinstance(p, dict)]
                 # Try picking owner persona for calendar_list_slots
                 for p in self.personas:
                     pid = str(p.get("id") or p.get("persona_id") or "")
-                    role = str(p.get("role") or "").lower()
+                    role = str(p.get("role") or p.get("title") or "").lower()
                     if pid and any(w in role for w in ("owner", "founder", "ceo", "seller")):
                         self.calendar_owner = pid
                         break
@@ -140,7 +159,7 @@ class LiveOperatorEngine:
                 ids = []
                 for ch in channels:
                     if isinstance(ch, dict):
-                        cid = str(ch.get("id") or ch.get("channel_id") or "")
+                        cid = str(ch.get("channel_id") or ch.get("id") or "")
                         if cid:
                             ids.append(cid)
                             if self.primary_channel_id is None and any(k in cid.lower() for k in ("email", "mail", "direct", "dm")):

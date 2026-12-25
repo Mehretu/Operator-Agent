@@ -365,10 +365,13 @@ class OperatorFrontDoor:
 
         elif name == "deliver":
             event_id = str(args.get("event_id") or make_idempotency_key(json.dumps(args, sort_keys=True)))
-            key = f"evt:{event_id}"
+            cur = self._current_session()
+            run_id = cur["run_id"] if cur else "default"
+            # Scope idempotency strictly per run_id so repeated practice runs never return stale cached answers!
+            key = f"evt:{run_id}:{event_id}"
             cached = self._get_cached(key)
             if cached is not None:
-                log_block("DUP", f"event_id={event_id} -> returning cached response", cached)
+                log_block("DUP", f"run_id={run_id} event_id={event_id} -> returning cached response", cached)
                 resp = cached
             elif self.kill_switch.is_engaged():
                 resp = {
@@ -383,9 +386,7 @@ class OperatorFrontDoor:
                 kind = str(args.get("kind") or "tick")
                 virtual_now = args.get("virtual_now")
                 payload = args.get("payload") or {}
-                log_block("EVENT", f"event_id={event_id}  kind={kind}  vnow={virtual_now}", payload)
-                cur = self._current_session()
-                run_id = cur["run_id"] if cur else "default"
+                log_block("EVENT", f"run_id={run_id}  event_id={event_id}  kind={kind}  vnow={virtual_now}", payload)
                 self.active_in_flight.append(event_id)
                 if cur:
                     self.conn.execute("UPDATE sessions SET state = 'working' WHERE run_id = ?", (run_id,))
@@ -430,18 +431,19 @@ class OperatorFrontDoor:
 
         elif name == "stop":
             stop_id = str(args.get("stop_id") or make_idempotency_key("stop", str(args.get("reason", "")), str(args.get("virtual_now", ""))))
-            key = f"stop:{stop_id}"
+            cur = self._current_session()
+            run_id = cur["run_id"] if cur else "default"
+            key = f"stop:{run_id}:{stop_id}"
             cached = self._get_cached(key)
             if cached is not None:
                 resp = cached
             else:
                 reason = str(args.get("reason") or "stop invoked via operator contract")
                 self.kill_switch.engage(reason, actor="simhours_stop")
-                cur = self._current_session()
                 if cur:
                     self.conn.execute(
                         "UPDATE sessions SET state = 'stopped', stopped_at = ? WHERE run_id = ?",
-                        (utc_now_iso(), cur["run_id"]),
+                        (utc_now_iso(), run_id),
                     )
                 resp = {"stopped": True, "open_actions": len(self.active_in_flight)}
                 self._set_cached(key, resp)

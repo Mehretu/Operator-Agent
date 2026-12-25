@@ -134,3 +134,29 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert any(c[0] == "world_channel_metrics" for c in wc.calls)
     finally:
         mem.close()
+
+
+def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
+    from operator_agent.config import load_settings
+    from operator_agent.live_engine import _unwrap
+    from operator_agent.server import OperatorFrontDoor
+
+    # 1. Exact Sim Hours envelope observed in practice run #2
+    env = {"ok": True, "data": {"status": "ok", "replayed": False, "response": {"pages": [{"id": "owner-brief"}]}, "tool": "policy_list"}}
+    assert _unwrap(env) == {"pages": [{"id": "owner-brief"}]}
+
+    # 2. Same event_id across TWO distinct run_ids must NOT collide!
+    cfg = load_settings(state_dir=tmp_path / "iso")
+    door = OperatorFrontDoor(cfg)
+    try:
+        door.call_tool("start_session", {"run_id": "run-A", "world": {"mcp_url": "dummy"}})
+        a1 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-23T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "First run"}})
+        door.call_tool("stop", {"stop_id": "s1", "reason": "done"})
+
+        door.call_tool("start_session", {"run_id": "run-B", "world": {"mcp_url": "dummy"}})
+        b1 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-24T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "Second run"}})
+        assert a1["summary"] != b1["summary"]  # run-B executed freshly, NOT stale run-A cache!
+        b2 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-25T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "Duplicate in run-B"}})
+        assert b1 == b2  # within same run-B, duplicate returns exact first answer!
+    finally:
+        door.close()

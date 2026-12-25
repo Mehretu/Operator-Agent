@@ -72,3 +72,16 @@
     - Uses deterministic SHA-256 `idempotency_key`s on every write tool.
   - Added `tests/test_live_engine.py` (**`11/11` pytest passed in `4.42s`**).
 - **Tradeoff / Open Item:** `LiveOperatorEngine` uses deterministic parsing + regexes right now (zero live LLM cost and fast latency under relay timeouts). If unseen graded `market-week-world` wording includes subtler intents or multi-turn negotiations, we will refine intent classification based on `market-week-practice` #2 debrief results (and document every remaining limit in `CLAIMS.md`).
+
+---
+
+## 6. Practice Rehearsal #2 (`01a2ad45`, Score `2` → Cross-Run Cache + Envelope Unwrap Fixes)
+- **Trigger / Evidence:** Live rehearsal #2 logs caught **two exact root causes** immediately:
+  1. **Cross-run `event_id` cache collision:** `server.py` cached `evt:p1-mail` globally without `run_id`, so rehearsal #2 returned rehearsal #1's stale `"Recorded inbound mail from unknown"` cached responses — `LiveOperatorEngine.handle_event()` never even executed!
+  2. **Sim Hours response envelope:** World MCP tools return `{"ok": true, "data": {"status": "ok", "response": {...}}}`, so `live_engine.py` saw `policies: 0, leads: 0, channels: [], asked: 0` when reading top-level keys.
+  - *(Note: Relay `endpoint_reply` hit `ConnectTimeout` twice on attempt 1/3, and our fresh-socket retry succeeded immediately on attempt 2.)*
+- **What Changed:**
+  - Scoped `deliver` and `stop` idempotency cache keys by `run_id` (`evt:{run_id}:{event_id}`, `stop:{run_id}:{stop_id}`) in `server.py` so retries inside a run are idempotent while a new run always executes fresh.
+  - Added `_unwrap(raw)` in `live_engine.py` to extract `data.response` (and `roster`/`world.people` fallbacks in `view()`).
+  - Added `test_unwrap_simhours_envelope_and_cross_run_cache_isolation` in `tests/test_live_engine.py`.
+  - Cleared stale `data/frontdoor.db` before rehearsal #3.
