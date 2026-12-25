@@ -406,7 +406,7 @@ class OperatorFrontDoor:
             resp = {
                 "state": state,
                 "in_flight": list(self.active_in_flight),
-                "memory_version": int(cur["memory_version"]) if cur else 0,
+                "memory_version": f"v{int(cur['memory_version'])}" if cur else "v0",
             }
 
         elif name == "stop":

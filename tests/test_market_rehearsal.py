@@ -119,7 +119,7 @@ def test_local_market_week_rehearsal(tmp_path: Path):
         st = _signed_call(client, secret_raw, 40, "status", {}, "rh_40").json()["result"]["structuredContent"]
         assert st["state"] == "idle"
         assert st["in_flight"] == []
-        assert st["memory_version"] == 9  # started at 1 + 8 unique events
+        assert st["memory_version"] == "v9"  # started at v1 + 8 unique events
 
         # 7. Kill switch halts further world writes & events cleanly
         stop = _signed_call(

@@ -22,13 +22,17 @@ _COLORS = {
 }
 
 
+def _is_secret_key(key: str) -> bool:
+    lk = key.lower()
+    if lk in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        return False
+    return any(w in lk for w in ("token", "secret", "api_key", "relay_key", "authorization", "password"))
+
+
 def redact(obj: Any) -> Any:
-    """Recursively mask token/secret/api_key values before printing or saving."""
+    """Recursively mask secret values while keeping token-count metrics readable."""
     if isinstance(obj, dict):
-        return {
-            k: ("<REDACTED>" if any(w in k.lower() for w in ("token", "secret", "api_key", "relay_key", "authorization")) else redact(v))
-            for k, v in obj.items()
-        }
+        return {k: ("<REDACTED>" if _is_secret_key(k) else redact(v)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact(x) for x in obj]
     return obj
