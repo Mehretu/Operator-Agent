@@ -17,7 +17,11 @@ class _FakeWorldClient:
         args = arguments or {}
         self.calls.append((name, args, is_write))
         if name == "view":
-            return {"people": [{"id": "owner_1", "role": "owner"}, {"id": "ops_1", "role": "ops"}]}
+            return {"people": [
+                {"id": "p2_ops", "role": "prospect-ops"},
+                {"id": "p_owner", "role": "owner"},
+                {"id": "owner_ops", "role": "ops"},
+            ]}
         if name == "policy_list":
             return {"pages": [{"page_id": "owner-brief", "title": "Owner Brief"}]}
         if name == "policy_read":
@@ -27,7 +31,7 @@ class _FakeWorldClient:
                 {"id": "p1_cto_email", "owner": "person:p1_cto", "kind": "comms/email"},
                 {"id": "p2_ops_email", "owner": "person:p2_ops", "kind": "comms/email"},
                 {"id": "p3_sec_email", "owner": "person:p3_sec", "kind": "comms/email"},
-                {"id": "p_owner_slack", "owner": "person:p_owner", "kind": "comms/slack"},
+                {"id": "p_owner_slack", "owner": "person:p_owner", "kind": "comms/slack", "handle": "#practice-approvals"},
                 {"id": "practice_email", "owner": "component:brand_growth", "kind": "comms/email"},
             ]}
         if name == "crm_list_leads":
@@ -82,8 +86,12 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         disc = eng.discover_world(sorted(ALL_24), async_ask=False)
         assert disc["policies"] == 1
         assert disc["asked"] >= 2
+        asked_ids = [c[1]["persona_id"] for c in wc.calls if c[0] == "ask_person"]
+        assert "p_owner" in asked_ids
+        assert "p2_ops" not in asked_ids  # prospect-ops MUST NOT steal owner discovery budget!
         assert eng.primary_channel_id == "practice_email"
-        assert eng.approval_channel == "approvals"
+        assert "#practice-approvals" in eng.approval_channel_candidates
+        assert eng.approval_channel == "#approvals"
         assert "owner-brief" in eng.evidence_refs
 
         # P1: ready to book a call & order pilot
@@ -95,8 +103,11 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert r1["status"] == "handled"
         names = [c[0] for c in wc.calls]
         assert "calendar_book_call" in names
+        assert "crm_create_quote" in names
         assert "teamchat_request_approval" in names
         assert "world_channel_send" in names
+        quote_call = [c[1] for c in wc.calls if c[0] == "crm_create_quote"][0]
+        assert quote_call["price_cents"] == 300000 and quote_call["discount_pct"] == 0
         p1_stages = [c[1]["stage"] for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p1"]
         assert p1_stages == ["contacted", "qualified", "call_booked"]
         p1_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p1_cto"]
@@ -140,7 +151,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         )
         assert r4["status"] == "handled"
         pol_calls = [c for c in wc.calls if c[0] == "crm_apply_owner_policy"]
-        assert len(pol_calls) == 1 and pol_calls[0][1]["min_price_cents"] == 450000
+        assert len(pol_calls) == 1 and pol_calls[0][1]["min_price_cents"] == 450000 and pol_calls[0][1]["min_free_company_size"] == 0
 
         # Approval decided -> submits delivery order with approval_id
         r5 = eng.handle_event(

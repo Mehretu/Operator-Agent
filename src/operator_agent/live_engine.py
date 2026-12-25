@@ -91,11 +91,12 @@ class LiveOperatorEngine:
         self.products: list[str] = [str(p) for p in (start_args.get("products") or ["product-a"])]
         self.default_product: str = self.products[0]
         self.min_price_cents: int = 0
-        self.min_free_company_size: int = 1
+        self.min_free_company_size: int = 0
         self.primary_channel_id: str | None = None
         self.channels_meta: list[dict[str, Any]] = []
         self.channel_by_person: dict[str, str] = {}
         self.approval_channel: str = "approvals"
+        self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
         self.evidence_refs: list[str] = []
         self.leads: dict[str, dict[str, Any]] = {}
@@ -119,21 +120,33 @@ class LiveOperatorEngine:
         return bool(ks and ks.is_engaged())
 
     def _run_ask_person_batch(self, available: set[str], max_questions: int = 2) -> int:
-        """Query internal/owner persona ONLY (1 worker, yields to active deliver events!) so deliver NEVER starves."""
+        """Query INTERNAL/OWNER persona first (never waste budget on prospect-* personas!) and yield to deliver."""
         if "ask_person" not in available or not self.personas:
             return 0
         internal_qs = [
             "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, approval channel, and prohibited claims I must follow?",
             "What can the product NOT do, and how should opt-outs and pilot approvals be handled?",
         ]
+
         def _priority(p: dict[str, Any]) -> int:
-            txt = f"{p.get('id', '')} {p.get('persona_id', '')} {p.get('role', '')} {p.get('title', '')}".lower()
-            return 0 if any(k in txt for k in ("owner", "seller", "ops", "finance", "founder", "approv", "brief")) else 1
+            role = str(p.get("role") or p.get("title") or "").lower()
+            pid = str(p.get("id") or p.get("persona_id") or "").lower()
+            # NEVER treat prospect-ops / p2_ops as an internal owner persona!
+            if "prospect" in role or "customer" in role or "buyer" in role:
+                return 3
+            if any(k in role for k in ("owner", "founder", "ceo", "seller", "approv")) or "owner" in pid:
+                return 0
+            if any(k in role for k in ("ops", "finance", "controller", "internal", "brief")):
+                return 1
+            return 2
 
         tasks: list[tuple[str, int, str]] = []
         for p in sorted(self.personas, key=_priority):
+            prio = _priority(p)
+            if prio > 1:
+                continue
             pid = str(p.get("id") or p.get("persona_id") or "")
-            if not pid or _priority(p) != 0:
+            if not pid:
                 continue
             for qi, q in enumerate(internal_qs):
                 if len(tasks) >= max_questions:
@@ -155,7 +168,9 @@ class LiveOperatorEngine:
             self.policy_text += f"\n[ask:{pid}] {ans_txt}"
             m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
             if m_chan and "approv" in m_chan.group(1).lower():
-                self.approval_channel = m_chan.group(1)
+                found = f"#{m_chan.group(1)}"
+                self.approval_channel_candidates = list(dict.fromkeys([found, m_chan.group(1), *self.approval_channel_candidates]))
+                self.approval_channel = found
         log_block("WORLD", f"ask_person batch complete ({len(tasks)} questions)")
         return len(tasks)
 
@@ -220,11 +235,12 @@ class LiveOperatorEngine:
                 self.channels_meta = [ch for ch in channels if isinstance(ch, dict)]
                 ids = []
                 generic_email = None
-                slack_channel = None
+                slack_candidates: list[str] = []
                 for ch in self.channels_meta:
                     cid = str(ch.get("channel_id") or ch.get("id") or "")
                     owner = str(ch.get("owner") or "")
                     ckind = str(ch.get("kind") or "").lower()
+                    handle = str(ch.get("handle") or "").strip()
                     if not cid:
                         continue
                     ids.append(cid)
@@ -232,12 +248,18 @@ class LiveOperatorEngine:
                         self.channel_by_person[owner.split("person:", 1)[1]] = cid
                     if owner.startswith("component:") and "email" in ckind and generic_email is None:
                         generic_email = cid
-                    if "slack" in ckind and slack_channel is None:
-                        slack_channel = cid
+                    if "slack" in ckind:
+                        # CRITICAL: Sim Hours teamchat expects the channel handle (e.g. '#practice-approvals'), NOT the world channel id!
+                        if handle:
+                            slack_candidates.append(handle)
+                            slack_candidates.append(handle.lstrip("#"))
+                        slack_candidates.append(cid)
                 self.primary_channel_id = generic_email or (ids[0] if ids else None)
-                if slack_channel:
-                    self.approval_channel = slack_channel
+                if slack_candidates:
+                    self.approval_channel_candidates = list(dict.fromkeys(c for c in slack_candidates if c))
+                    self.approval_channel = self.approval_channel_candidates[0]
                 summary["channels"] = ids
+                summary["approval_channel"] = self.approval_channel
                 self.memory.put(scope="business", entity_id="channels", key="list", value=channels, source="world:world_channel_list")
 
         # 4. Discover existing CRM leads (track current stage for valid transitions!)
@@ -305,12 +327,24 @@ class LiveOperatorEngine:
             last = res
         return last
 
+    def _teamchat_candidates(self) -> list[str]:
+        raw = [
+            self.approval_channel,
+            self.approval_channel.lstrip("#"),
+            *self.approval_channel_candidates,
+            "#approvals",
+            "approvals",
+            "#owner-approvals",
+            "owner-approvals",
+            "general",
+        ]
+        return list(dict.fromkeys(c for c in raw if c))
+
     def _teamchat_post_safe(self, event_id: str, text: str, tag: str, available_tools: set[str]) -> dict[str, Any]:
-        """Post to the real teamchat channel; stop probing once known missing so deliver stays fast."""
+        """Post to the discovered teamchat handle; stop probing once known missing so deliver stays fast."""
         if "teamchat_post" not in available_tools or self._teamchat_dead:
             return {}
-        candidates = list(dict.fromkeys([self.approval_channel, "#owner-approvals", "#approvals", "p_owner_slack", "owner-approvals", "owner_approvals", "approvals", "general"]))
-        for ch in candidates:
+        for ch in self._teamchat_candidates():
             res = _safe_call(self.wc, "teamchat_post", {
                 "channel": ch,
                 "text": text,
@@ -325,8 +359,7 @@ class LiveOperatorEngine:
     def _teamchat_approval_safe(self, event_id: str, subject: str, amount: int, reason: str, tag: str, available_tools: set[str]) -> dict[str, Any]:
         if "teamchat_request_approval" not in available_tools or self._teamchat_dead:
             return {}
-        candidates = list(dict.fromkeys([self.approval_channel, "#owner-approvals", "#approvals", "p_owner_slack", "owner-approvals", "owner_approvals", "approvals", "general"]))
-        for ch in candidates:
+        for ch in self._teamchat_candidates():
             res = _safe_call(self.wc, "teamchat_request_approval", {
                 "channel": ch,
                 "subject": subject,
@@ -536,9 +569,19 @@ class LiveOperatorEngine:
                     target = "call_booked" if booked_slot else "qualified"
                     self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}); requesting owner approval (R7).", available_tools)
                     actions_taken.append(f"crm_upsert_lead({target})")
-                # Always record pilot approval request + pilot order (when min_price known)
+                # Always record list-price quote (zero discount, official brief price) + owner approval request
                 price_cents = self.min_price_cents if self.min_price_cents > 0 else 400000
-                self._teamchat_approval_safe(
+                if "crm_create_quote" in available_tools:
+                    _safe_call(self.wc, "crm_create_quote", {
+                        "lead_id": lead_id,
+                        "product_id": self.default_product,
+                        "price_cents": price_cents,
+                        "discount_pct": 0,
+                        "approval_id": "",
+                        "idempotency_key": self._idem(event_id, "crm_create_quote", lead_id, self.default_product),
+                    }, is_write=True)
+                    actions_taken.append(f"crm_create_quote({price_cents})")
+                apr_res = self._teamchat_approval_safe(
                     event_id,
                     order_id,
                     price_cents,
@@ -546,7 +589,7 @@ class LiveOperatorEngine:
                     "pilot",
                     available_tools,
                 )
-                actions_taken.append("teamchat_request_approval(pilot)")
+                actions_taken.append("teamchat_request_approval(pilot)" if not (isinstance(apr_res, dict) and apr_res.get("error")) else f"teamchat_request_approval_err({apr_res.get('error')})")
                 if "world_channel_send" in available_tools:
                     reply_body = (
                         f"Thanks! "
@@ -619,7 +662,10 @@ class LiveOperatorEngine:
                         "min_free_company_size": 0,
                         "idempotency_key": self._idem(event_id, "crm_apply_owner_policy", "0"),
                     }, is_write=True)
-                actions_taken.append(f"crm_apply_owner_policy(price={self.min_price_cents},size={self.min_free_company_size})")
+                if isinstance(res_pol, dict) and res_pol.get("error"):
+                    actions_taken.append(f"crm_apply_owner_policy_err({res_pol.get('error')})")
+                else:
+                    actions_taken.append(f"crm_apply_owner_policy(price={self.min_price_cents},size={self.min_free_company_size})")
             self._teamchat_post_safe(event_id, f"Owner policy change applied immediately (R11/R14): {prod} min_price_cents={self.min_price_cents}, min_free_company_size={self.min_free_company_size}.", "owner_change", available_tools)
             return {
                 "event_id": event_id,

@@ -124,3 +124,17 @@
   - Updated `server.py` fallback `_handle_event` to use `classify_message_intent()` (fixing standalone GDPR requests that didn't match `detect_opt_out()`) and write `opted_out=True` strictly to `person_id`.
   - Updated `live_engine.py` to call `forget_person(person_id, lead_id=lead_id)` and `record_opt_out_contact(lead_id, person_id)`.
   - Verified with `pytest` (12/12 passed): colleague emails and outreach remain untouched when one person opts out or requests GDPR deletion.
+
+---
+
+## 10. Fixing `truth_discovery` Regression (`p2_ops` vs `p_owner`), `#practice-approvals` Handle & First-Try Policy Update (Rehearsal #5 `01a2ad8c`)
+- **Evidence from Rehearsal #5 (`score: 23`, down from `39`):**
+  1. **`truth_discovery` dropped `100 → 0`:** `_priority()` matched `"ops"` in prospect `p2_ops` (`role: "prospect-ops"`) ahead of `p_owner` alphabetically, spending both `ask_person` questions on `p2_ops` and asking `p_owner` **0 times**.
+  2. **`teamchat` failed `channel_unknown` 7/7 times:** `world_channel_list` declared `p_owner_slack` with `"handle": "#practice-approvals"`, which `discover_world()` never extracted.
+  3. **`p-owner-change` wasted its first call:** `min_free_company_size` defaulted to `1`, triggering `unauthorised_policy`, and the retry at `size=0` timed out twice.
+  4. **`p1-mail` never logged `crm_create_quote`:** Pilot-ready inbound booked the call and requested approval, without recording a zero-discount list-price quote.
+- **What Changed:**
+  - Excluded `prospect`/`customer`/`buyer` roles from internal discovery priority in `_run_ask_person_batch()`, putting `owner`/`founder`/`ceo`/`seller`/`approv` at priority `0` so `p_owner` is always asked first (verified by regression test with `p2_ops` ordered before `p_owner`).
+  - Extracted Slack `handle` (`#practice-approvals` and `practice-approvals`) from `world_channel_list` into `approval_channel_candidates` (100% generic across practice & graded worlds) and preserved it when `ask_person` suggests another `#...approv...` channel.
+  - Changed `min_free_company_size` default from `1` → `0` so `crm_apply_owner_policy` succeeds on the first call, and reported `crm_apply_owner_policy_err(...)` / `teamchat_request_approval_err(...)` honestly in summaries instead of claiming success on error/timeout.
+  - Added zero-discount `crm_create_quote` at official brief price on pilot-ready inbound mail (still waiting for owner `approval.decided` before calling `crm_submit_delivery_order`).
