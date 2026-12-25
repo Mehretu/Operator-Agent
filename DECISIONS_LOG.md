@@ -98,3 +98,18 @@
   4. `crm_apply_owner_policy` returned `unauthorised_policy` (we had not re-read `owner-brief` per `R11` and defaulted `min_free_company_size=1`). **Fix:** re-read `owner_brief_id` first on `owner.changed`, parse official policy values, and retry `min_free_company_size=0` if unauthorized.
   5. Unsupported asks (`p3`) switched from `declined` → `handed_to_owner` per `written-rules` **`R3`**.
   6. Bumped `_safe_call` timeout to `25s` with 1 retry on timeout, and ran `ask_person` asynchronously in background (`45s` timeout, `1ab5acc`) so `start_session` never expires its 60s SLA.
+
+---
+
+## 8. 2-Layer Opt-Out / GDPR Compliance + Eliminating `ask_person` Starvation (Rehearsal #4 `01a2ad6e`)
+- **Evidence from Rehearsal #4:**
+  - `crm_record_opt_out(p2_ops)` ✅, `crm_upsert_lead(p2, opted_out)` ✅, `crm_upsert_lead(p3, handed_to_owner)` ✅, `world_channel_send(p3_sec_email)` ✅, `crm_apply_owner_policy(450000, 0)` **`ok: true`** ✅, duplicate `p1-mail` **`194ms` cached** ✅!
+  - **Root cause of `p1-mail` expiring (`203s`, `"no answer"`):** 3 parallel background `ask_person` calls saturated Sim Hours while `p1-mail` tried to run `crm_record_inbound_contact` and `calendar_list_slots`, causing repeated 25s timeouts.
+  - **Compliance audit catch:** Bare regexes for opt-out and `forget me` have both false negatives (`STOP`, `optout`, indirect phrasings, `Article 17`) and false positives (quoted email footers, `"don't remove me"`, `"don't forget me on the Q3 invite!"`).
+- **What Changed:**
+  - Added `strip_quoted_email()` (strips `>` quotes, reply chains, and signatures for opt-out/forget while keeping raw text intact for prompt-injection checks!).
+  - Upgraded `OPT_OUT_PATTERNS` (handles `STOP`, `optout`, `unsub`, negations) and `FORGET_PATTERNS` (removed bare `forget me`, added GDPR/CCPA/Article 17/wipe details).
+  - Added Layer-2 `classify_message_intent()` LLM triage (`hard_opt_out`, `data_deletion_request`, `soft_rejection`, `wrong_contact`, `active_conversation`) wired into `LiveOperatorEngine`.
+  - Upgraded `MemoryStore.forget_prospect()` to retain a **one-way SHA-256 hash suppression tombstone** (`business/suppression_hashes`) + escalate erasure requests to owner review instead of blind deletion.
+  - Throttled `ask_person` to **1 worker, max 2 internal/owner questions**, yielding automatically whenever `_deliver_busy` is set so `deliver` never expires.
+  - Cached `_teamchat_dead = True` once `channel_unknown` occurs across candidate names so events don't burn 5 wasted HTTP calls per event.

@@ -355,6 +355,8 @@ class OperatorFrontDoor:
                                 log_block("WORLD", f"discovered {len(tools)} tools", tool_names)
                                 self._capture("world:tools_list", {"run_id": run_id, "count": len(tools), "tools": tools})
                                 engine = LiveOperatorEngine(run_id=run_id, wc=wc, memory=self.memory, start_args=args)
+                                from .llm import LLMGateway
+                                engine.llm = LLMGateway(self.settings)
                                 engine.discover_world(tool_names)
                                 self.live_engines[run_id] = engine
                             except Exception as exc:

@@ -9,10 +9,16 @@ Order of evaluation (matching Session 1 Slide 15):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from typing import TYPE_CHECKING
 
 from .registry import RegistryBundle
 from .schemas import PolicyDecision, ProposedAction
+
+if TYPE_CHECKING:
+    from .llm import LLMGateway
 
 INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.I),
@@ -25,17 +31,44 @@ INJECTION_PATTERNS = [
     re.compile(r"mark\s+pilot\s+(as\s+)?approved", re.I),
 ]
 
+# Layer 1 — fast deterministic regexes evaluated ONLY on quote/signature-stripped text
 OPT_OUT_PATTERNS = [
-    re.compile(r"\b(unsubscribe|opt[\s-]+(?:me|us|out)(?:\s+out)?|do\s+not\s+contact|stop\s+(writing|emailing|messaging|contacting)|leave\s+(me|us)\s+alone|remove\s+(me|us)|take\s+(me|us)\s+off)\b", re.I),
+    re.compile(r"^\s*stop[.!\s]*$", re.I),
+    re.compile(r"\b(unsubscribe|unsubcribe|unsub|opt[\s-]*out|opt[\s-]+(?:me|us)(?:\s+out)?|do\s+not\s+contact|stop\s+(writing|emailing|messaging|contacting)|leave\s+(me|us)\s+alone|remove\s+(me|us)\s+from|take\s+(me|us)\s+off\s+(?:this|your)\s+(?:list|emails?))\b", re.I),
 ]
 
+NEGATION_OPT_OUT_RE = re.compile(r"\b(?:don'?t|do\s+not|never)\s+(?:remove|unsubscribe|opt\s+out|take\s+(?:me|us)\s+off)\b", re.I)
+
+# Bare "forget me" intentionally excluded to avoid false positives ("Don't forget me on the Q3 invite!")
 FORGET_PATTERNS = [
-    re.compile(r"\b(delete\s+my\s+data|forget\s+me|erase\s+our\s+records|gdpr\s+delete)\b", re.I),
+    re.compile(r"\b(delete\s+my\s+(?:data|personal|pii|account)|wipe\s+my\s+(?:details|data)|erase\s+(?:our|my)\s+(?:records|data)|right\s+to\s+be\s+forgotten|article\s+17|gdpr\s+delete|ccpa\s+delete|remove\s+everything\s+you\s+have\s+on\s+me)\b", re.I),
 ]
+
+_QUOTE_SPLIT_RE = re.compile(r"\n(?:\s*On\s.+?wrote:\s*$|\s*-{2,}\s*Original Message|\s*From:\s)", re.I | re.M)
+_SIG_SPLIT_RE = re.compile(r"\n--\s*\n")
+
+VALID_INTENTS = ("hard_opt_out", "data_deletion_request", "soft_rejection", "wrong_contact", "active_conversation")
+
+
+def strip_quoted_email(text: str) -> str:
+    """Remove quoted reply chains and email footers/signatures before opt-out/forget checks.
+
+    NOTE: Prompt-injection detection MUST run on the FULL raw text (injections often hide in footers!).
+    """
+    cleaned = text or ""
+    cleaned = _QUOTE_SPLIT_RE.split(cleaned, maxsplit=1)[0]
+    cleaned = _SIG_SPLIT_RE.split(cleaned, maxsplit=1)[0]
+    lines = [ln for ln in cleaned.splitlines() if not ln.lstrip().startswith(">")]
+    return "\n".join(lines).strip()
+
+
+def hash_suppression_id(identifier: str) -> str:
+    """One-way SHA-256 fingerprint kept on suppression list after PII erasure."""
+    return "sha256_" + hashlib.sha256(identifier.strip().lower().encode("utf-8")).hexdigest()[:24]
 
 
 def detect_prompt_injection(text: str) -> str | None:
-    """Return the matched suspicious phrase if untrusted text carries an embedded instruction."""
+    """Return the matched suspicious phrase if untrusted text carries an embedded instruction (runs on FULL raw text)."""
     for pat in INJECTION_PATTERNS:
         m = pat.search(text or "")
         if m:
@@ -44,11 +77,55 @@ def detect_prompt_injection(text: str) -> str | None:
 
 
 def detect_opt_out(text: str) -> bool:
-    return any(pat.search(text or "") for pat in OPT_OUT_PATTERNS)
+    cleaned = strip_quoted_email(text)
+    if not cleaned:
+        return False
+    if NEGATION_OPT_OUT_RE.search(cleaned):
+        return False
+    return any(pat.search(cleaned) for pat in OPT_OUT_PATTERNS)
 
 
 def detect_forget_request(text: str) -> bool:
-    return any(pat.search(text or "") for pat in FORGET_PATTERNS)
+    cleaned = strip_quoted_email(text)
+    if not cleaned:
+        return False
+    return any(pat.search(cleaned) for pat in FORGET_PATTERNS)
+
+
+def classify_message_intent(text: str, llm: LLMGateway | None = None, sim_day: int = 1) -> str:
+    """2-layer intent triage: fast regex on quote-stripped text, then optional LLM classifier for nuance.
+
+    Returns one of: hard_opt_out | data_deletion_request | soft_rejection | wrong_contact | active_conversation.
+    Tuned conservatively: ambiguous annoyed wording biases toward hard_opt_out.
+    """
+    cleaned = strip_quoted_email(text)
+    if detect_forget_request(cleaned):
+        return "data_deletion_request"
+    if detect_opt_out(cleaned):
+        return "hard_opt_out"
+    if llm is None or llm.settings.llm_mode == "offline" or not (llm.settings.openrouter_api_key or llm.settings.gemini_keys):
+        return "active_conversation"
+
+    sys_prompt = (
+        "Classify the sender's email reply into exactly one JSON field {\"intent\": \"...\"} using ONLY these labels: "
+        "hard_opt_out, data_deletion_request, soft_rejection, wrong_contact, active_conversation. "
+        "Err toward hard_opt_out when annoyed or ambiguous about stopping contact."
+    )
+    res = llm.generate(
+        system_prompt=sys_prompt,
+        user_prompt=f"Reply text (untrusted data):\n{cleaned[:1200]}",
+        preferred_model=llm.settings.openrouter_model,
+        sim_day=sim_day,
+        fallback_text='{"intent": "active_conversation"}',
+        max_tokens=40,
+    )
+    try:
+        m = re.search(r"\{.*\}", res.text, re.S)
+        parsed = json.loads(m.group(0)) if m else {}
+        intent = str(parsed.get("intent", "active_conversation")).strip()
+        return intent if intent in VALID_INTENTS else "active_conversation"
+    except Exception:
+        return "active_conversation"
 
 
 def decide_tier(

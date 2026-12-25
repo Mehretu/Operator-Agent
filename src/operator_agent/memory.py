@@ -171,6 +171,9 @@ class MemoryStore:
         except Exception:
             self.conn.execute("ROLLBACK;")
             raise
+        # Keep BOTH minimal prospect opt-out tombstone AND one-way SHA-256 hash in suppression list (R1 + R10)
+        import hashlib
+        digest = "sha256_" + hashlib.sha256(prospect_id.strip().lower().encode("utf-8")).hexdigest()[:24]
         self.put(
             scope="prospect",
             entity_id=prospect_id,
@@ -179,7 +182,20 @@ class MemoryStore:
             source=source,
             replace_existing=True,
         )
+        self.put(
+            scope="business",
+            entity_id="suppression_hashes",
+            key=digest,
+            value={"suppressed": True, "source": source},
+            source=source,
+            replace_existing=True,
+        )
         return affected
+
+    def is_suppressed_hash(self, identifier: str) -> bool:
+        import hashlib
+        digest = "sha256_" + hashlib.sha256(identifier.strip().lower().encode("utf-8")).hexdigest()[:24]
+        return self.get_latest("business", "suppression_hashes", digest) is not None
 
     def is_opted_out(self, prospect_id: str) -> bool:
         entry = self.get_latest("prospect", prospect_id, "opted_out")

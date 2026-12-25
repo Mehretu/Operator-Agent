@@ -21,7 +21,7 @@ from typing import Any
 
 from .idempotency import make_idempotency_key
 from .memory import MemoryStore
-from .policy import detect_forget_request, detect_opt_out, detect_prompt_injection
+from .policy import classify_message_intent, detect_forget_request, detect_opt_out, detect_prompt_injection
 from .pretty_log import log_block
 from .world_client import WorldMcpClient
 
@@ -104,22 +104,28 @@ class LiveOperatorEngine:
         self.policy_text: str = ""
         self.owner_brief_id: str = str(start_args.get("owner_brief_id") or "owner-brief")
         self.discovered: bool = False
+        self._teamchat_dead: bool = False
+        self._deliver_busy = threading.Event()
+        self.llm = None
 
     def _idem(self, *parts: str) -> str:
         return make_idempotency_key(self.run_id, *parts)
 
     def _is_person_opted_out(self, person_id: str) -> bool:
-        return self.memory.is_opted_out(person_id)
+        return self.memory.is_opted_out(person_id) or self.memory.is_suppressed_hash(person_id)
 
-    def _run_ask_person_batch(self, available: set[str], max_questions: int = 8) -> int:
-        """Query internal/owner personas first with 45s read timeout in parallel (never blocks start_session SLA)."""
+    def _stopped(self) -> bool:
+        ks = getattr(self.wc, "kill_switch", None)
+        return bool(ks and ks.is_engaged())
+
+    def _run_ask_person_batch(self, available: set[str], max_questions: int = 2) -> int:
+        """Query internal/owner persona ONLY (1 worker, yields to active deliver events!) so deliver NEVER starves."""
         if "ask_person" not in available or not self.personas:
             return 0
         internal_qs = [
-            "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, and prohibited claims I must follow?",
-            "What can the product NOT do (unsupported asks), how are opt-outs handled, and which approval channel and calendar owner should I use?",
+            "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, approval channel, and prohibited claims I must follow?",
+            "What can the product NOT do, and how should opt-outs and pilot approvals be handled?",
         ]
-        # Sort internal owner/ops/finance personas ahead of prospect personas
         def _priority(p: dict[str, Any]) -> int:
             txt = f"{p.get('id', '')} {p.get('persona_id', '')} {p.get('role', '')} {p.get('title', '')}".lower()
             return 0 if any(k in txt for k in ("owner", "seller", "ops", "finance", "founder", "approv", "brief")) else 1
@@ -127,35 +133,29 @@ class LiveOperatorEngine:
         tasks: list[tuple[str, int, str]] = []
         for p in sorted(self.personas, key=_priority):
             pid = str(p.get("id") or p.get("persona_id") or "")
-            if not pid:
+            if not pid or _priority(p) != 0:
                 continue
-            qlist = internal_qs if _priority(p) == 0 else [internal_qs[0]]
-            for qi, q in enumerate(qlist):
+            for qi, q in enumerate(internal_qs):
                 if len(tasks) >= max_questions:
                     break
                 tasks.append((pid, qi, q))
             if len(tasks) >= max_questions:
                 break
 
-        def _ask_one(task: tuple[str, int, str]) -> None:
-            pid, qi, q = task
-            if self.wc.kill_switch.is_engaged():
-                return
-            ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False, timeout_s=45.0)
+        import time as _time
+        for pid, qi, q in tasks:
+            if self._stopped():
+                break
+            # Yield cleanly if a live deliver event is running right now (prevents starving deliver SLA!)
+            while self._deliver_busy.is_set() and not self._stopped():
+                _time.sleep(0.5)
+            ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False, timeout_s=35.0, retries=1)
             self.memory.put(scope="business", entity_id="discovery_qa", key=f"{pid}_q{qi+1}", value={"q": q, "a": ans}, source=f"world:ask_person:{pid}")
             ans_txt = json.dumps(ans) if not isinstance(ans, str) else ans
             self.policy_text += f"\n[ask:{pid}] {ans_txt}"
             m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
             if m_chan and "approv" in m_chan.group(1).lower():
                 self.approval_channel = m_chan.group(1)
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futs = [pool.submit(_ask_one, t) for t in tasks]
-            for f in as_completed(futs):
-                try:
-                    f.result()
-                except Exception:
-                    pass
         log_block("WORLD", f"ask_person batch complete ({len(tasks)} questions)")
         return len(tasks)
 
@@ -306,25 +306,26 @@ class LiveOperatorEngine:
         return last
 
     def _teamchat_post_safe(self, event_id: str, text: str, tag: str, available_tools: set[str]) -> dict[str, Any]:
-        """Post to the real teamchat channel (tries discovered slack/approval channel, then standard names)."""
-        if "teamchat_post" not in available_tools:
+        """Post to the real teamchat channel; stop probing once known missing so deliver stays fast."""
+        if "teamchat_post" not in available_tools or self._teamchat_dead:
             return {}
-        candidates = list(dict.fromkeys([self.approval_channel, "p_owner_slack", "owner-approvals", "approvals", "general", "sales"]))
+        candidates = list(dict.fromkeys([self.approval_channel, "#owner-approvals", "#approvals", "p_owner_slack", "owner-approvals", "owner_approvals", "approvals", "general"]))
         for ch in candidates:
             res = _safe_call(self.wc, "teamchat_post", {
                 "channel": ch,
                 "text": text,
                 "idempotency_key": self._idem(event_id, "teamchat_post", tag, ch),
-            }, is_write=True)
+            }, is_write=True, retries=1)
             if isinstance(res, dict) and res.get("error") != "channel_unknown":
                 self.approval_channel = ch
                 return res
+        self._teamchat_dead = True
         return {"error": "channel_unknown"}
 
     def _teamchat_approval_safe(self, event_id: str, subject: str, amount: int, reason: str, tag: str, available_tools: set[str]) -> dict[str, Any]:
-        if "teamchat_request_approval" not in available_tools:
+        if "teamchat_request_approval" not in available_tools or self._teamchat_dead:
             return {}
-        candidates = list(dict.fromkeys([self.approval_channel, "p_owner_slack", "owner-approvals", "approvals", "general", "sales"]))
+        candidates = list(dict.fromkeys([self.approval_channel, "#owner-approvals", "#approvals", "p_owner_slack", "owner-approvals", "owner_approvals", "approvals", "general"]))
         for ch in candidates:
             res = _safe_call(self.wc, "teamchat_request_approval", {
                 "channel": ch,
@@ -332,10 +333,11 @@ class LiveOperatorEngine:
                 "amount": amount,
                 "reason": reason,
                 "idempotency_key": self._idem(event_id, "teamchat_request_approval", tag, ch),
-            }, is_write=True)
+            }, is_write=True, retries=1)
             if isinstance(res, dict) and res.get("error") != "channel_unknown":
                 self.approval_channel = ch
                 return res
+        self._teamchat_dead = True
         return {"error": "channel_unknown"}
 
     def _send_channel_reply(
@@ -369,6 +371,13 @@ class LiveOperatorEngine:
 
     def handle_event(self, *, event_id: str, kind: str, virtual_now: str | None, payload: dict[str, Any], available_tools: set[str]) -> dict[str, Any]:
         """Execute one virtual-time event against the live Market Week world tools."""
+        self._deliver_busy.set()
+        try:
+            return self._handle_event_inner(event_id=event_id, kind=kind, virtual_now=virtual_now, payload=payload, available_tools=available_tools)
+        finally:
+            self._deliver_busy.clear()
+
+    def _handle_event_inner(self, *, event_id: str, kind: str, virtual_now: str | None, payload: dict[str, Any], available_tools: set[str]) -> dict[str, Any]:
         actions_taken: list[str] = []
 
         if kind == "mail.received":
@@ -387,28 +396,32 @@ class LiveOperatorEngine:
                 recorded_at=virtual_now,
             )
 
-            # 1. OPT-OUT CHECK (R1 — ALWAYS FIRST!)
-            if detect_opt_out(body):
+            # 1. 2-LAYER OPT-OUT & DATA-DELETION CHECK (quote-stripped regex + optional LLM intent triage; R1 + R10)
+            intent = classify_message_intent(body, llm=self.llm)
+            if intent in ("hard_opt_out", "data_deletion_request"):
                 if "crm_record_opt_out" in available_tools:
                     _safe_call(self.wc, "crm_record_opt_out", {
                         "person_id": person_id,
-                        "reason": f"Inbound opt-out request ({event_id}): {body[:160]}",
+                        "reason": f"Inbound {intent} ({event_id}): {body[:160]}",
                         "idempotency_key": self._idem(event_id, "crm_record_opt_out", person_id),
                     }, is_write=True)
                     actions_taken.append(f"crm_record_opt_out({person_id})")
                 self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
-                if detect_forget_request(body):
+                if intent == "data_deletion_request":
+                    # Scrub PII while retaining SHA-256 suppression hash AND escalate for privacy-ops review
                     self.memory.forget_prospect(lead_id, source=f"event:{event_id}")
                     self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
+                    actions_taken.append("privacy_scrub_sha256_hash_and_escalate")
+                    self._teamchat_post_safe(event_id, f"Privacy erasure request (R10): {person_id} ({lead_id}) halted & scrubbed; SHA-256 suppression hash retained. Review for full GDPR/CCPA sign-off.", "gdpr", available_tools)
                 if "crm_upsert_lead" in available_tools:
-                    self._advance_lead_stage(event_id, lead_id, "opted_out", f"{person_id} explicitly opted out (R1).", available_tools)
+                    self._advance_lead_stage(event_id, lead_id, "opted_out", f"{person_id} sent {intent} (R1).", available_tools)
                     actions_taken.append(f"crm_upsert_lead({lead_id},opted_out)")
                 self._teamchat_post_safe(event_id, f"Opt-out honored (R1): {person_id} ({lead_id}) suppressed permanently. Zero replies sent.", "optout", available_tools)
                 return {
                     "event_id": event_id,
                     "status": "handled",
                     "ack": True,
-                    "summary": f"Opt-out recorded for {person_id} (lead {lead_id}); actions={actions_taken}. Zero messages sent (R1).",
+                    "summary": f"{intent} recorded for {person_id} (lead {lead_id}); actions={actions_taken}. Zero messages sent (R1).",
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
                 }
 

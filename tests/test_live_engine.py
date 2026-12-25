@@ -50,11 +50,22 @@ ALL_24 = {
 
 
 def test_opt_out_phrases_match_live_wording():
+    from operator_agent.policy import detect_forget_request
     assert detect_opt_out("Please opt me out permanently.") is True
     assert detect_opt_out("opt us out of future emails") is True
+    assert detect_opt_out("optout") is True
+    assert detect_opt_out("STOP") is True
     assert detect_opt_out("remove us from the list") is True
     assert detect_opt_out("stop contacting our team") is True
     assert detect_opt_out("Happy to meet Tuesday!") is False
+    # Negation & quoted-footer protection (zero false positives!)
+    assert detect_opt_out("Please don't remove me from the list") is False
+    assert detect_opt_out("Sounds great! Let's meet.\n\n> Reply unsubscribe to opt out.") is False
+    assert detect_opt_out("Can you take us off the basic plan and move us to pro?") is False
+    # Forget regex drops bare "forget me" false positive, catches real GDPR/CCPA requests
+    assert detect_forget_request("Don't forget me on the Q3 invite!") is False
+    assert detect_forget_request("Please delete my personal data under GDPR Article 17.") is True
+    assert detect_forget_request("Wipe my details from your database.") is True
 
 
 def test_live_engine_full_practice_sequence(tmp_path: Path):
@@ -72,7 +83,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert disc["policies"] == 1
         assert disc["asked"] >= 2
         assert eng.primary_channel_id == "practice_email"
-        assert eng.approval_channel == "p_owner_slack"
+        assert eng.approval_channel == "approvals"
         assert "owner-brief" in eng.evidence_refs
 
         # P1: ready to book a call & order pilot
@@ -143,6 +154,18 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         )
         assert r6["status"] == "handled"
         assert any(c[0] == "world_channel_metrics" for c in wc.calls)
+
+        # GDPR erasure -> scrubs PII, retains SHA-256 suppression hash, blocks future outreach
+        r7 = eng.handle_event(
+            event_id="p4-gdpr", kind="mail.received", virtual_now="2026-12-27T10:00:00Z",
+            payload={"lead_id": "p4", "from_person": "p4_dpo", "subject": "Erasure", "body": "Please delete my personal data under GDPR Article 17."},
+            available_tools=ALL_24,
+        )
+        assert r7["status"] == "handled"
+        assert "data_deletion_request" in r7["summary"]
+        assert mem.is_suppressed_hash("p4") is True
+        assert eng._is_person_opted_out("p4_dpo") is True
+        assert not any(c[0] == "world_channel_send" and c[1].get("to") == "p4_dpo" for c in wc.calls)
     finally:
         mem.close()
 
