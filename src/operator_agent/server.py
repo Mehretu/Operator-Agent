@@ -29,7 +29,7 @@ from .idempotency import make_idempotency_key
 from .kill_switch import KillSwitch
 from .live_engine import LiveOperatorEngine
 from .memory import MemoryStore
-from .policy import detect_forget_request, detect_opt_out, detect_prompt_injection
+from .policy import classify_message_intent, detect_prompt_injection
 from .pretty_log import log_block, redact
 from .registry import load_registries
 from .schemas import utc_now_iso
@@ -194,16 +194,18 @@ class OperatorFrontDoor:
             text = str(payload.get("text") or payload.get("body") or "")
             prospect_id = str(payload.get("lead_id") or payload.get("prospect_id") or payload.get("from_person") or payload.get("from") or "unknown")
             person_id = str(payload.get("from_person") or payload.get("person_id") or prospect_id)
-            if detect_opt_out(text):
+            intent = classify_message_intent(text)
+            if intent in ("hard_opt_out", "data_deletion_request"):
+                # Opt-out belongs strictly to the person, never the whole company (avoid blocking colleagues).
                 self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
-                self.memory.put(scope="prospect", entity_id=prospect_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
-                if detect_forget_request(text):
-                    self.memory.forget_prospect(prospect_id, source=f"event:{event_id}")
+                self.memory.record_opt_out_contact(prospect_id, person_id, source=f"event:{event_id}", recorded_at=virtual_now)
+                if intent == "data_deletion_request":
+                    self.memory.forget_person(person_id, lead_id=prospect_id, source=f"event:{event_id}")
                 return {
                     "event_id": event_id,
                     "status": "handled",
                     "ack": True,
-                    "summary": _cap_summary(f"Opt-out honored (R1) for {person_id} (lead {prospect_id}); no further outreach permitted."),
+                    "summary": _cap_summary(f"{intent} honored (R1) for {person_id} (lead {prospect_id}); no further outreach permitted."),
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
                 }
             inj = detect_prompt_injection(text)

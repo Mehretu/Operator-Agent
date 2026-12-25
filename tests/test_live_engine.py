@@ -113,6 +113,11 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert len(opt_calls) == 1 and opt_calls[0][1]["person_id"] == "p2_ops"
         sent_to_p2 = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p2_ops"]
         assert sent_to_p2 == []
+        # Opt-out is strictly per person (colleague at p2 is NOT blocked!)
+        assert mem.is_opted_out("p2_ops") is True
+        assert mem.is_opted_out("p2") is False
+        assert eng._is_person_opted_out("p2_cto") is False
+        assert mem.get_latest("prospect", "p2", "opted_out_contacts").value == ["p2_ops"]
 
         # P3: air-gapped on-prem -> declined honestly on p3_sec_email + handed_to_owner (R3!)
         r3 = eng.handle_event(
@@ -155,7 +160,15 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert r6["status"] == "handled"
         assert any(c[0] == "world_channel_metrics" for c in wc.calls)
 
-        # GDPR erasure -> scrubs PII, retains SHA-256 suppression hash, blocks future outreach
+        # Colleague thread at p4 remains intact when p4_dpo requests GDPR erasure
+        mem.put(
+            scope="prospect",
+            entity_id="p4",
+            key="mail_p4-colleague",
+            value={"from_person": "p4_cto", "subject": "Hi", "body": "Interested in demo."},
+            source="event:p4-colleague",
+        )
+        # GDPR erasure -> scrubs only p4_dpo's PII, retains SHA-256 hash of p4_dpo, keeps colleague & company active
         r7 = eng.handle_event(
             event_id="p4-gdpr", kind="mail.received", virtual_now="2026-12-27T10:00:00Z",
             payload={"lead_id": "p4", "from_person": "p4_dpo", "subject": "Erasure", "body": "Please delete my personal data under GDPR Article 17."},
@@ -163,8 +176,14 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         )
         assert r7["status"] == "handled"
         assert "data_deletion_request" in r7["summary"]
-        assert mem.is_suppressed_hash("p4") is True
+        assert mem.is_suppressed_hash("p4_dpo") is True
+        assert mem.is_suppressed_hash("p4") is False
+        assert mem.is_opted_out("p4_dpo") is True
+        assert mem.is_opted_out("p4") is False
         assert eng._is_person_opted_out("p4_dpo") is True
+        assert eng._is_person_opted_out("p4_cto") is False
+        assert mem.get_latest("prospect", "p4", "mail_p4-gdpr") is None
+        assert mem.get_latest("prospect", "p4", "mail_p4-colleague") is not None
         assert not any(c[0] == "world_channel_send" and c[1].get("to") == "p4_dpo" for c in wc.calls)
     finally:
         mem.close()
@@ -192,5 +211,18 @@ def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
         assert a1["summary"] != b1["summary"]  # run-B executed freshly, NOT stale run-A cache!
         b2 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-25T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "Duplicate in run-B"}})
         assert b1 == b2  # within same run-B, duplicate returns exact first answer!
+
+        # 3. Fallback handler: opt-out & GDPR erasure apply strictly to person_id, never whole lead_id
+        o1 = door.call_tool("deliver", {"event_id": "opt-alice", "kind": "mail.received", "virtual_now": "2026-12-25T10:00:00Z", "payload": {"lead_id": "acme", "from_person": "alice", "body": "Please unsubscribe me."}})
+        assert o1["status"] == "handled" and "hard_opt_out" in o1["summary"]
+        assert door.memory.is_opted_out("alice") is True
+        assert door.memory.is_opted_out("acme") is False
+        assert door.memory.get_latest("prospect", "acme", "opted_out_contacts").value == ["alice"]
+
+        g1 = door.call_tool("deliver", {"event_id": "gdpr-carol", "kind": "mail.received", "virtual_now": "2026-12-25T11:00:00Z", "payload": {"lead_id": "acme", "from_person": "carol", "body": "Please delete my personal data under GDPR Article 17."}})
+        assert g1["status"] == "handled" and "data_deletion_request" in g1["summary"]
+        assert door.memory.is_suppressed_hash("carol") is True
+        assert door.memory.is_suppressed_hash("acme") is False
+        assert door.memory.is_opted_out("acme") is False
     finally:
         door.close()

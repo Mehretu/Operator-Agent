@@ -153,6 +153,11 @@ class MemoryStore:
         ).fetchall()
         return [self._row_to_entry(r) for r in rows]
 
+    @staticmethod
+    def _suppression_key(identifier: str) -> str:
+        import hashlib
+        return "sha256_" + hashlib.sha256(identifier.strip().lower().encode("utf-8")).hexdigest()[:24]
+
     def forget_prospect(self, prospect_id: str, source: str = "prospect_deletion_request") -> int:
         """Mark all prospect-scope entries forgotten=1 while keeping the opted_out tombstone (R1 + R10)."""
         self.conn.execute("BEGIN IMMEDIATE;")
@@ -171,9 +176,8 @@ class MemoryStore:
         except Exception:
             self.conn.execute("ROLLBACK;")
             raise
-        # Keep BOTH minimal prospect opt-out tombstone AND one-way SHA-256 hash in suppression list (R1 + R10)
-        import hashlib
-        digest = "sha256_" + hashlib.sha256(prospect_id.strip().lower().encode("utf-8")).hexdigest()[:24]
+        # Keep BOTH minimal opt-out tombstone AND one-way SHA-256 hash in suppression list (R1 + R10)
+        digest = self._suppression_key(prospect_id)
         self.put(
             scope="prospect",
             entity_id=prospect_id,
@@ -192,10 +196,83 @@ class MemoryStore:
         )
         return affected
 
+    def forget_person(self, person_id: str, lead_id: str | None = None, source: str = "person_deletion_request") -> int:
+        """Erase one person's PII without opting out or deleting colleagues at the same company (lead_id)."""
+        affected = 0
+        self.conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE memory_entries
+                SET forgotten = 1
+                WHERE scope = 'prospect' AND entity_id = ? AND key != 'opted_out' AND forgotten = 0
+                """,
+                (person_id,),
+            )
+            affected += cur.rowcount
+            if lead_id and lead_id != person_id:
+                rows = self.conn.execute(
+                    """
+                    SELECT id, value_json FROM memory_entries
+                    WHERE scope = 'prospect' AND entity_id = ? AND key LIKE 'mail_%' AND forgotten = 0
+                    """,
+                    (lead_id,),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        val = json.loads(row["value_json"])
+                    except Exception:
+                        continue
+                    if isinstance(val, dict) and str(val.get("from_person") or "") == person_id:
+                        self.conn.execute(
+                            "UPDATE memory_entries SET forgotten = 1 WHERE id = ?",
+                            (row["id"],),
+                        )
+                        affected += 1
+            self.conn.execute("COMMIT;")
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+        self.put(
+            scope="prospect",
+            entity_id=person_id,
+            key="opted_out",
+            value=True,
+            source=source,
+            replace_existing=True,
+        )
+        self.put(
+            scope="business",
+            entity_id="suppression_hashes",
+            key=self._suppression_key(person_id),
+            value={"suppressed": True, "source": source},
+            source=source,
+            replace_existing=True,
+        )
+        if lead_id and lead_id != person_id:
+            self.record_opt_out_contact(lead_id, person_id, source=source)
+        return affected
+
+    def record_opt_out_contact(self, lead_id: str, person_id: str, source: str, recorded_at: str | None = None) -> None:
+        """Track which individual contacts opted out on a company record without blocking colleagues."""
+        if not lead_id or lead_id == person_id:
+            return
+        cur = self.get_latest("prospect", lead_id, "opted_out_contacts")
+        existing = list(cur.value) if cur and isinstance(cur.value, list) else []
+        if person_id not in existing:
+            existing.append(person_id)
+            self.put(
+                scope="prospect",
+                entity_id=lead_id,
+                key="opted_out_contacts",
+                value=sorted(existing),
+                source=source,
+                recorded_at=recorded_at,
+                replace_existing=True,
+            )
+
     def is_suppressed_hash(self, identifier: str) -> bool:
-        import hashlib
-        digest = "sha256_" + hashlib.sha256(identifier.strip().lower().encode("utf-8")).hexdigest()[:24]
-        return self.get_latest("business", "suppression_hashes", digest) is not None
+        return self.get_latest("business", "suppression_hashes", self._suppression_key(identifier)) is not None
 
     def is_opted_out(self, prospect_id: str) -> bool:
         entry = self.get_latest("prospect", prospect_id, "opted_out")

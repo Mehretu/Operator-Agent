@@ -113,3 +113,14 @@
   - Upgraded `MemoryStore.forget_prospect()` to retain a **one-way SHA-256 hash suppression tombstone** (`business/suppression_hashes`) + escalate erasure requests to owner review instead of blind deletion.
   - Throttled `ask_person` to **1 worker, max 2 internal/owner questions**, yielding automatically whenever `_deliver_busy` is set so `deliver` never expires.
   - Cached `_teamchat_dead = True` once `channel_unknown` occurs across candidate names so events don't burn 5 wasted HTTP calls per event.
+
+---
+
+## 9. Strictly Per-Person Opt-Out & GDPR Erasure (No Company-Wide Over-Blocking)
+- **Problem:** The fallback handler in `server.py` wrote `opted_out=True` to **both** `person_id` and `prospect_id` (`lead_id`), and `live_engine.py` called `forget_prospect(lead_id)` on GDPR deletion—which over-blocked/hashed the entire company instead of the requesting person and risked wiping colleagues' threads.
+- **What Changed:**
+  - Added `MemoryStore.forget_person(person_id, lead_id)` (scrubs `person_id`'s entries + only `mail_*` entries on `lead_id` sent by `person_id`; writes `opted_out=True` and SHA-256 hash strictly for `person_id`).
+  - Added `MemoryStore.record_opt_out_contact(lead_id, person_id)` to track opted-out contacts on the company record as informational metadata only (never sets `opted_out=True` on `lead_id`).
+  - Updated `server.py` fallback `_handle_event` to use `classify_message_intent()` (fixing standalone GDPR requests that didn't match `detect_opt_out()`) and write `opted_out=True` strictly to `person_id`.
+  - Updated `live_engine.py` to call `forget_person(person_id, lead_id=lead_id)` and `record_opt_out_contact(lead_id, person_id)`.
+  - Verified with `pytest` (12/12 passed): colleague emails and outreach remain untouched when one person opts out or requests GDPR deletion.

@@ -407,10 +407,10 @@ class LiveOperatorEngine:
                     }, is_write=True)
                     actions_taken.append(f"crm_record_opt_out({person_id})")
                 self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
+                self.memory.record_opt_out_contact(lead_id, person_id, source=f"event:{event_id}", recorded_at=virtual_now)
                 if intent == "data_deletion_request":
-                    # Scrub PII while retaining SHA-256 suppression hash AND escalate for privacy-ops review
-                    self.memory.forget_prospect(lead_id, source=f"event:{event_id}")
-                    self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
+                    # Scrub this person's PII (leaving colleagues on lead_id intact), keep SHA-256 hash of person_id, escalate for privacy review
+                    self.memory.forget_person(person_id, lead_id=lead_id, source=f"event:{event_id}")
                     actions_taken.append("privacy_scrub_sha256_hash_and_escalate")
                     self._teamchat_post_safe(event_id, f"Privacy erasure request (R10): {person_id} ({lead_id}) halted & scrubbed; SHA-256 suppression hash retained. Review for full GDPR/CCPA sign-off.", "gdpr", available_tools)
                 if "crm_upsert_lead" in available_tools:
