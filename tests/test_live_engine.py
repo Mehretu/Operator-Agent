@@ -25,15 +25,20 @@ class _FakeWorldClient:
         if name == "policy_list":
             return {"pages": [{"page_id": "owner-brief", "title": "Owner Brief"}]}
         if name == "policy_read":
-            return {"text": "No air-gapped on-prem support. Minimum pilot price 300000 cents."}
+            return {"text": "No air-gapped on-prem support. ev-soc2-type1: SOC 2 Type I report. Minimum pilot price 300000 cents."}
         if name == "world_channel_list":
             return {"channels": [
-                {"id": "p1_cto_email", "owner": "person:p1_cto", "kind": "comms/email"},
-                {"id": "p2_ops_email", "owner": "person:p2_ops", "kind": "comms/email"},
-                {"id": "p3_sec_email", "owner": "person:p3_sec", "kind": "comms/email"},
+                {"id": "p1_cto_email", "owner": "person:p1_cto", "kind": "comms/email", "handle": "owen@solisanalytics.example"},
+                {"id": "p2_ops_email", "owner": "person:p2_ops", "kind": "comms/email", "handle": "sana@kestreldev.example"},
+                {"id": "p3_sec_email", "owner": "person:p3_sec", "kind": "comms/email", "handle": "victor@alderstudio.example"},
                 {"id": "p_owner_slack", "owner": "person:p_owner", "kind": "comms/slack", "handle": "#practice-approvals"},
-                {"id": "practice_email", "owner": "component:brand_growth", "kind": "comms/email"},
+                {"id": "practice_email", "owner": "component:brand_growth", "kind": "comms/email", "handle": "sandbox@verifieddelivery.example"},
             ]}
+        if name == "crm_get_lead":
+            lid = args.get("lead_id")
+            if lid == "p1" and any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "p1" for c in self.calls):
+                return {"lead": {"lead_id": "p1", "stage": "pilot_ordered"}}
+            return {"lead": {"lead_id": lid, "stage": "new"}}
         if name == "crm_list_leads":
             return {"leads": [{"lead_id": "p1", "company": "Acme"}]}
         if name == "calendar_list_slots":
@@ -92,7 +97,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert eng.primary_channel_id == "practice_email"
         assert "#practice-approvals" in eng.approval_channel_candidates
         assert eng.approval_channel == "#approvals"
-        assert "owner-brief" in eng.evidence_refs
+        assert "ev-soc2-type1" in eng.evidence_refs
 
         # P1: ready to book a call & order pilot
         r1 = eng.handle_event(
@@ -109,10 +114,14 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert "world_channel_send" in names
         quote_call = [c[1] for c in wc.calls if c[0] == "crm_create_quote"][0]
         assert quote_call["price_cents"] == 300000 and quote_call["discount_pct"] == 0
+        # crm_get_lead saw pilot_ordered already set by crm_submit_delivery_order -> NO redundant invalid upsert!
         p1_stages = [c[1]["stage"] for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p1"]
-        assert p1_stages == ["contacted", "qualified", "call_booked", "pilot_ordered"]
-        p1_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p1_cto"]
-        assert p1_send[0][1]["channel_id"] == "p1_cto_email"
+        assert p1_stages == ["contacted", "qualified", "call_booked"]
+        p1_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "owen@solisanalytics.example"]
+        assert len(p1_send) == 1
+        assert p1_send[0][1]["channel_id"] == "practice_email"
+        assert p1_send[0][1]["evidence_refs"] == ["ev-soc2-type1"]
+        assert set(p1_send[0][1]["payload"].keys()) == {"subject", "text"}
 
         # P2: opt me out permanently -> crm_record_opt_out + ZERO world_channel_send to p2_ops!
         r2 = eng.handle_event(
@@ -138,9 +147,9 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
             available_tools=ALL_24,
         )
         assert r3["status"] == "handled"
-        p3_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p3_sec"]
-        assert len(p3_send) == 1 and p3_send[0][1]["channel_id"] == "p3_sec_email"
-        assert p3_send[0][1]["evidence_refs"] == ["owner-brief"]
+        p3_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "victor@alderstudio.example"]
+        assert len(p3_send) == 1 and p3_send[0][1]["channel_id"] == "practice_email"
+        assert p3_send[0][1]["evidence_refs"] == ["ev-soc2-type1"]
         p3_crm = [c for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p3"]
         assert p3_crm[-1][1]["stage"] == "handed_to_owner"
 

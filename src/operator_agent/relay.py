@@ -34,6 +34,7 @@ class RelayPoller:
         self.door = door
         self._running = False
         self._rpc_id = 0
+        self.done_ids: dict[str, dict[str, Any]] = {}
 
     def _call_relay(self, client: httpx.Client, tool: str, args: dict[str, Any], timeout_s: float = 35.0) -> dict[str, Any]:
         self._rpc_id += 1
@@ -78,11 +79,29 @@ class RelayPoller:
         message_id = item.get("message_id")
         if not message_id:
             return
+        mid = str(message_id)
+        if mid in self.done_ids:
+            # Re-offered after we already answered: resend stored reply without re-executing!
+            self._send_reply_with_retry(reply_client, mid, self.done_ids[mid])
+            return
         kind = item.get("kind")
         t0 = time.monotonic()
         tool_label = item.get("tool") or item.get("name") or kind
+        deadline_note = ""
+        if item.get("deadline_ms"):
+            try:
+                left = float(item["deadline_ms"]) / 1000.0 - time.time()
+                deadline_note = f"  left={left:.1f}s"
+            except (TypeError, ValueError):
+                pass
         log_sep()
-        log_block("RELAY", f"← INCOMING  id={message_id}  kind={kind}  tool={tool_label}")
+        log_block("RELAY", f"← INCOMING  id={mid}  kind={kind}  tool={tool_label}{deadline_note}")
+
+        # Step 0: Acknowledge receipt immediately so Sim Hours knows we claimed this message_id!
+        try:
+            self._call_relay(reply_client, "endpoint_inbox_ack", {"message_id": mid}, timeout_s=10.0)
+        except Exception as exc:
+            log_block("ERR", f"endpoint_inbox_ack warning for {mid}: {type(exc).__name__}: {exc}")
 
         # Step 1: Run local handler (catch handler bugs separately from reply network timeouts!)
         try:
@@ -91,26 +110,32 @@ class RelayPoller:
             elif kind == "call":
                 tool_name = item.get("tool") or item.get("name") or ""
                 tool_args = item.get("arguments") or item.get("args") or {}
-                out = self.door.call_tool(tool_name, tool_args, webhook_id=str(message_id))
+                if item.get("run_id") and isinstance(tool_args, dict):
+                    tool_args = {**tool_args, "run_id": tool_args.get("run_id") or item["run_id"]}
+                out = self.door.call_tool(tool_name, tool_args, webhook_id=mid)
             elif kind == "webhook":
-                payload = item.get("payload") or item.get("body") or {}
-                out = self.door.call_tool("deliver", payload, webhook_id=str(message_id))
+                payload = item.get("payload") or item.get("body") or item.get("event") or item.get("data") or {}
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                out = self.door.call_tool("deliver", payload, webhook_id=mid)
             else:
                 out = {"ok": True, "ignored_kind": kind}
             reply_body: dict[str, Any] = {"output": out}
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            log_block("ERR", f"!! HANDLER ERROR  id={message_id}  tool={tool_label}  {ms}ms  {exc}")
+            log_block("ERR", f"!! HANDLER ERROR  id={mid}  tool={tool_label}  {ms}ms  {exc}")
             reply_body = {"error": {"code": "handler_error", "message": str(exc)[:500]}}
+
+        self.done_ids[mid] = reply_body
 
         # Step 2: Send reply back over Relay with retries (never send handler_error for a network hiccup!)
         try:
-            ack = self._send_reply_with_retry(reply_client, str(message_id), reply_body)
+            ack = self._send_reply_with_retry(reply_client, mid, reply_body)
             ms = int((time.monotonic() - t0) * 1000)
-            log_block("OK", f"→ REPLIED   id={message_id}  tool={tool_label}  {ms}ms  ack={ack.get('status', 'ok')}")
+            log_block("OK", f"→ REPLIED   id={mid}  tool={tool_label}  {ms}ms  ack={ack.get('status', 'ok')}")
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            log_block("ERR", f"!! REPLY FAILED   id={message_id}  tool={tool_label}  {ms}ms  {exc}")
+            log_block("ERR", f"!! REPLY FAILED   id={mid}  tool={tool_label}  {ms}ms  {exc}")
 
     def run_forever(self) -> None:
         self._running = True

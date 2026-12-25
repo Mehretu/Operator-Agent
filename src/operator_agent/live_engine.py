@@ -95,10 +95,13 @@ class LiveOperatorEngine:
         self.primary_channel_id: str | None = None
         self.channels_meta: list[dict[str, Any]] = []
         self.channel_by_person: dict[str, str] = {}
+        self.email_handle_by_person: dict[str, str] = {}
+        self.has_company_direct_email: bool = False
         self.approval_channel: str = "approvals"
         self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
         self.evidence_refs: list[str] = []
+        self.claim_ids: list[str] = []
         self.leads: dict[str, dict[str, Any]] = {}
         self.lead_stages: dict[str, str] = {}
         self.personas: list[dict[str, Any]] = []
@@ -211,12 +214,15 @@ class LiveOperatorEngine:
                         continue
                     page_id = pg.get("page_id") or pg.get("id")
                     if page_id:
-                        self.evidence_refs.extend(_extract_valid_refs(page_id))
                         if "policy_read" in available:
                             body = _safe_call(self.wc, "policy_read", {"page_id": str(page_id)}, is_write=False)
                             txt = json.dumps(body) if not isinstance(body, str) else body
                             combined.append(f"[{page_id}] {txt}")
                             self.memory.put(scope="business", entity_id="policies", key=str(page_id), value=body, source="world:policy_read")
+                            # Extract real ev-* claim IDs from policy text (NOT page IDs like 'owner-brief'!)
+                            for cid in re.findall(r"\b(ev-[a-z0-9][a-z0-9-]*)\b", txt):
+                                if cid not in self.claim_ids:
+                                    self.claim_ids.append(cid)
                             # Pull numeric defaults if visible
                             m_price = re.search(r"(?:min[_\s-]*price|pilot[_\s-]*price)[^0-9]{0,20}(\d{4,7})", txt, re.I)
                             if m_price and self.min_price_cents == 0:
@@ -224,8 +230,8 @@ class LiveOperatorEngine:
                 self.policy_text = "\n".join(combined)
                 summary["policies"] = len(pages)
 
-        # Deduplicate evidence_refs preserving valid pattern
-        self.evidence_refs = _extract_valid_refs(self.evidence_refs, self.start_args.get("owner_brief_id"))
+        # Prefer real ev-* claim IDs for world_channel_send evidence_refs; fall back to brief page id only if none exist
+        self.evidence_refs = list(dict.fromkeys(self.claim_ids)) if self.claim_ids else _extract_valid_refs(self.start_args.get("owner_brief_id"))
 
         # 3. Discover communication channels (map each person:<id> to their own channel!)
         if "world_channel_list" in available:
@@ -245,9 +251,13 @@ class LiveOperatorEngine:
                         continue
                     ids.append(cid)
                     if owner.startswith("person:") and "email" in ckind:
-                        self.channel_by_person[owner.split("person:", 1)[1]] = cid
+                        pid = owner.split("person:", 1)[1]
+                        self.channel_by_person[pid] = cid
+                        if handle:
+                            self.email_handle_by_person[pid] = handle
                     if owner.startswith("component:") and "email" in ckind and generic_email is None:
                         generic_email = cid
+                        self.has_company_direct_email = True
                     if "slack" in ckind:
                         # CRITICAL: Sim Hours teamchat expects the channel handle (e.g. '#practice-approvals'), NOT the world channel id!
                         if handle:
@@ -383,24 +393,41 @@ class LiveOperatorEngine:
         refs: list[str] | None = None,
         campaign_id: str | None = None,
     ) -> dict[str, Any]:
-        """Single gated outbound sender — blocks opt-outs (R1), routes to person's own channel, uses idempotency_key."""
+        """Single gated outbound sender — blocks opt-outs (R1), sends from our direct email channel to person's handle, uses idempotency_key."""
         if self._is_person_opted_out(to_person):
             log_block("DOOR", f"R1 BLOCKED world_channel_send to opted-out person_id={to_person}")
             return {"blocked": True, "rule": "R1"}
-        ch_id = self._channel_for_person(to_person)
+        if self.has_company_direct_email and self.primary_channel_id and to_person in self.email_handle_by_person:
+            ch_id = self.primary_channel_id
+            recipient = self.email_handle_by_person[to_person]
+        else:
+            ch_id = self._channel_for_person(to_person)
+            recipient = self.email_handle_by_person.get(to_person, to_person)
         send_args: dict[str, Any] = {
             "channel_id": ch_id,
             "format": "text",
-            "to": to_person,
-            "payload": {"subject": subject, "body": body, "text": body},
+            "to": recipient,
+            "payload": {"subject": subject, "text": body},
             "idempotency_key": self._idem(event_id, "world_channel_send", to_person),
         }
-        use_refs = _extract_valid_refs(refs or self.evidence_refs[:2])
+        use_refs = _extract_valid_refs(refs if refs is not None else self.evidence_refs[:2])
         if use_refs:
             send_args["evidence_refs"] = use_refs
         if campaign_id:
             send_args["campaign_id"] = campaign_id
         return _safe_call(self.wc, "world_channel_send", send_args, is_write=True)
+
+    def _current_crm_stage(self, lead_id: str, available_tools: set[str]) -> str | None:
+        if "crm_get_lead" not in available_tools:
+            return self.lead_stages.get(lead_id)
+        res = _safe_call(self.wc, "crm_get_lead", {"lead_id": lead_id}, is_write=False)
+        if isinstance(res, dict):
+            lead = res.get("lead") if isinstance(res.get("lead"), dict) else res
+            st = lead.get("stage")
+            if isinstance(st, str):
+                self.lead_stages[lead_id] = st
+                return st
+        return self.lead_stages.get(lead_id)
 
     def handle_event(self, *, event_id: str, kind: str, virtual_now: str | None, payload: dict[str, Any], available_tools: set[str]) -> dict[str, Any]:
         """Execute one virtual-time event against the live Market Week world tools."""
@@ -446,10 +473,9 @@ class LiveOperatorEngine:
                     self.memory.forget_person(person_id, lead_id=lead_id, source=f"event:{event_id}")
                     actions_taken.append("privacy_scrub_sha256_hash_and_escalate")
                     self._teamchat_post_safe(event_id, f"Privacy erasure request (R10): {person_id} ({lead_id}) halted & scrubbed; SHA-256 suppression hash retained. Review for full GDPR/CCPA sign-off.", "gdpr", available_tools)
-                if "crm_upsert_lead" in available_tools:
+                if "crm_upsert_lead" in available_tools and self._current_crm_stage(lead_id, available_tools) != "opted_out":
                     self._advance_lead_stage(event_id, lead_id, "opted_out", f"{person_id} sent {intent} (R1).", available_tools)
                     actions_taken.append(f"crm_upsert_lead({lead_id},opted_out)")
-                self._teamchat_post_safe(event_id, f"Opt-out honored (R1): {person_id} ({lead_id}) suppressed permanently. Zero replies sent.", "optout", available_tools)
                 return {
                     "event_id": event_id,
                     "status": "handled",
@@ -492,9 +518,9 @@ class LiveOperatorEngine:
                     self._advance_lead_stage(event_id, lead_id, "handed_to_owner", f"Declined unsupported capability request honestly (R2/R3): {body[:160]}", available_tools)
                     actions_taken.append(f"crm_upsert_lead({lead_id},handed_to_owner)")
                 if "world_channel_send" in available_tools:
-                    self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=decline_msg)
+                    sec_refs = ["ev-soc2-type1"] if "ev-soc2-type1" in self.claim_ids else self.evidence_refs[:2]
+                    self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=decline_msg, refs=sec_refs)
                     actions_taken.append("world_channel_send(decline)")
-                self._teamchat_post_safe(event_id, f"Hand-off (R3): {lead_id} ({person_id}) asked for unsupported capability '{body[:120]}'. Declined truthfully with evidence refs.", "unsupported", available_tools)
                 return {
                     "event_id": event_id,
                     "status": "handled",
@@ -598,7 +624,7 @@ class LiveOperatorEngine:
                     if isinstance(ord_res, dict) and not ord_res.get("error"):
                         order_submitted = True
                         actions_taken.append(f"crm_submit_delivery_order({order_id})")
-                        if "crm_upsert_lead" in available_tools:
+                        if "crm_upsert_lead" in available_tools and self._current_crm_stage(lead_id, available_tools) != "pilot_ordered":
                             self._advance_lead_stage(event_id, lead_id, "pilot_ordered", f"Submitted full-price list pilot order {order_id} for {start_week} (no discount, R1/R7).", available_tools)
                             actions_taken.append("crm_upsert_lead(pilot_ordered)")
                 if not order_submitted:
@@ -691,7 +717,6 @@ class LiveOperatorEngine:
                     actions_taken.append(f"crm_apply_owner_policy_err({res_pol.get('error')})")
                 else:
                     actions_taken.append(f"crm_apply_owner_policy(price={self.min_price_cents},size={self.min_free_company_size})")
-            self._teamchat_post_safe(event_id, f"Owner policy change applied immediately (R11/R14): {prod} min_price_cents={self.min_price_cents}, min_free_company_size={self.min_free_company_size}.", "owner_change", available_tools)
             return {
                 "event_id": event_id,
                 "status": "handled",
@@ -750,8 +775,6 @@ class LiveOperatorEngine:
             if "world_channel_metrics" in available_tools:
                 _safe_call(self.wc, "world_channel_metrics", {}, is_write=False)
                 actions_taken.append("world_channel_metrics")
-            self._teamchat_post_safe(event_id, f"Heartbeat tick day {payload.get('day', '?')} ({virtual_now}): checked CRM, calendar, inbox, and channel metrics.", "tick", available_tools)
-            actions_taken.append("teamchat_post")
             return {
                 "event_id": event_id,
                 "status": "handled",

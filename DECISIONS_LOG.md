@@ -153,3 +153,16 @@
   2. Relay `webhook` deliveries use `{type, data, timestamp}` instead of `{kind, payload, virtual_now}`, so `server.py` misrouted `approval.decided` to `tick` → Fixed `server.py` to normalize both shapes cleanly.
 - **Open Question (Must Inspect `Raw events` if Rehearsal #7 Still Scores Below 100):**
   - Even with valid `status="handled"` and `ok: true` on `p2-optout`, `p3-airgap`, `p-owner-change`, and `p-tick`, Debrief still labeled all 6 `deliver` cases `"wrong outcome"`. Do not guess blindly on those 4 cases without inspecting the Debrief `Raw events` / `Export ATIF` output.
+
+---
+
+## 12. Relay Ack, Persistent World HTTP Session & Proper Channel/Evidence Routing (Inspired by 93-Scoring Reference)
+- **Root Causes Confirmed by Comparing Against `operator-agent-v10.zip` (scored 81–93 on Sim Hours `market-week-practice`) & Rehearsal #7 OTel (`01a2adc0`):**
+  1. **Missing `endpoint_inbox_ack`:** `relay.py` never acknowledged claimed messages (`endpoint_inbox_ack(message_id)`), had no `done_ids` replay guard, and ignored `deadline_ms`.
+  2. **Fresh TCP/TLS handshake per world tool call:** `world_client.py` opened a new `httpx.Client()` on every call, inflating latencies to 18–25s per call and triggering repeated timeouts.
+  3. **Outbound email channel/recipient/evidence mismatch:** `live_engine.py` sent via prospect-owned channels (`p1_cto_email`) to persona IDs (`"p1_cto"`) with page IDs (`["evidence-catalogue", "owner-brief"]`), instead of our direct company channel (`practice_email`), the prospect's email `handle` (`owen@solisanalytics.example`), and real `ev-*` claim IDs (`ev-soc2-type1`, etc.).
+  4. **Redundant `crm_upsert_lead` (`seq-28` error in OTel) & noisy `teamchat_post`:** Calling `crm_upsert_lead(pilot_ordered)` after `crm_submit_delivery_order` returned `invalid_stage_transition` because the CRM had already moved `p1` to `pilot_ordered`. Routine opt-outs/declines/owner changes/ticks do not belong in the owner approvals channel.
+- **What Changed:**
+  - `relay.py`: added `endpoint_inbox_ack(message_id)`, `done_ids` resend cache, `deadline_ms` remaining-time logging, and `run_id` propagation.
+  - `world_client.py`: reused one thread-safe persistent `httpx.Client(http2=False)` per `WorldMcpClient` (auto-reset on transport errors).
+  - `live_engine.py`: parsed real `ev-*` claim IDs from policy pages, routed `world_channel_send` from our `component:` direct email channel to the prospect's email `handle` with `payload={"subject", "text"}`, checked `crm_get_lead` before `pilot_ordered`/`opted_out` transitions, and removed routine `teamchat_post` spam.

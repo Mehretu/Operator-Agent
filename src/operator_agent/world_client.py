@@ -8,6 +8,7 @@ Enforces two hard invariants before every tool call:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import threading
 from typing import Any
 
 import httpx
@@ -39,23 +40,49 @@ class WorldMcpClient:
         self.expires_at = expires_at
         self.kill_switch = kill_switch
         self._rpc_id = 0
+        self._lock = threading.Lock()
+        self._client: httpx.Client | None = None
 
-    def list_tools(self, timeout_s: float = 15.0) -> list[dict[str, Any]]:
-        """Inspect all available tool names & JSON Schemas on world.mcp_url (read-only discovery)."""
-        if _is_expired(self.expires_at):
-            raise WorldClientError(f"Blocked tools/list: operator_token expired at {self.expires_at}.")
-        self._rpc_id += 1
-        payload = {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}
+    def _get_client(self, timeout_s: float) -> httpx.Client:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(http2=False, timeout=httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0))
+        return self._client
+
+    def _reset_client(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+    def _post(self, payload: dict[str, Any], timeout_s: float) -> httpx.Response:
         headers = {
             "Authorization": f"Bearer {self.operator_token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
+        timeout = httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0)
+        with self._lock:
+            try:
+                resp = self._get_client(timeout_s).post(self.mcp_url, json=payload, headers=headers, timeout=timeout)
+                resp.raise_for_status()
+                return resp
+            except Exception:
+                self._reset_client()
+                raise
+
+    def list_tools(self, timeout_s: float = 15.0) -> list[dict[str, Any]]:
+        """Inspect all available tool names & JSON Schemas on world.mcp_url (read-only discovery)."""
+        if _is_expired(self.expires_at):
+            raise WorldClientError(f"Blocked tools/list: operator_token expired at {self.expires_at}.")
+        with self._lock:
+            self._rpc_id += 1
+            rpc_id = self._rpc_id
+        payload = {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}}
         print("[world <-] tools/list (read-only discovery)", flush=True)
-        with httpx.Client(timeout=timeout_s) as client:
-            resp = client.post(self.mcp_url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._post(payload, timeout_s)
+        data = resp.json()
         print(f"[world ->] tools/list status={resp.status_code}", flush=True)
         return list((data.get("result") or {}).get("tools") or [])
 
@@ -65,23 +92,18 @@ class WorldMcpClient:
         if _is_expired(self.expires_at):
             raise WorldClientError(f"Blocked world call '{name}': operator_token expired at {self.expires_at}.")
 
-        self._rpc_id += 1
+        with self._lock:
+            self._rpc_id += 1
+            rpc_id = self._rpc_id
         payload = {
             "jsonrpc": "2.0",
-            "id": self._rpc_id,
+            "id": rpc_id,
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments or {}},
         }
-        headers = {
-            "Authorization": f"Bearer {self.operator_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
         print(f"[world <-] tool={name} write={is_write}", flush=True)
-        with httpx.Client(timeout=timeout_s) as client:
-            resp = client.post(self.mcp_url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._post(payload, timeout_s)
+        data = resp.json()
         print(f"[world ->] tool={name} status={resp.status_code}", flush=True)
         if "error" in data:
             raise WorldClientError(f"World tool '{name}' failed: {data['error']}")
