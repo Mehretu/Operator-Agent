@@ -26,6 +26,7 @@ context_recipe:
     - owner_style_edits
     - single_product_offer_and_claims
     - single_prospect_memory
+    - pinned_commitments
   format: compact_markdown
   max_tokens: 1200
   writes_to:

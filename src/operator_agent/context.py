@@ -144,6 +144,25 @@ def assemble_context(
                 "max_concurrent_pilots": live_prod.max_concurrent_pilots,
             }
             sources_used.append(src)
+        elif src == "single_prospect_profile" and prospect_id:
+            comp = memory.get_latest("prospect", prospect_id, "company")
+            pers = memory.get_latest("prospect", prospect_id, "persona")
+            sel = memory.get_latest("prospect", prospect_id, "selected_product")
+            sections["prospect_profile"] = {
+                "prospect_id": prospect_id,
+                "company": comp.value if comp else prospect_id,
+                "persona": pers.value if pers else {},
+                "selected_product": sel.value if sel else None,
+            }
+            sources_used.append(src)
+        elif src == "single_prospect_pilot_spec" and prospect_id:
+            spec = (extra or {}).get("spec_summary") or f"Approved pilot scope for {prospect_id}"
+            sections["pilot_spec"] = {"prospect_id": prospect_id, "product_id": live_prod.id if live_prod else None, "spec": spec}
+            sources_used.append(src)
+        elif src == "owner_approval_record" and prospect_id:
+            approved = bool((extra or {}).get("owner_approved", False))
+            sections["owner_approval"] = {"prospect_id": prospect_id, "owner_approved": approved}
+            sources_used.append(src)
         elif src == "single_prospect_memory" and prospect_id:
             entries = memory.list_active(scope="prospect", entity_id=prospect_id)
             history_lines = [

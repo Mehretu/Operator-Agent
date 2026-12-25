@@ -24,6 +24,7 @@ context_recipe:
     - single_prospect_pilot_spec
     - owner_approval_record
     - active_pilot_capacity
+    - pinned_commitments
   format: structured_json
   max_tokens: 1000
   writes_to:

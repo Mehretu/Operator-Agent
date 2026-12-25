@@ -8,9 +8,9 @@
 | :--- | :--- | :--- | ---: | :--- | :--- |
 | `lead` | `owner_goal`, `work_summary`, `business_pricing_summary`, `active_pilots` | `structured_json` | 1000 | `work` | `full_email_transcripts`, `raw_tool_schemas`, `raw_secrets` |
 | `research` | `owner_rules`, `product_catalog_fit_signals`, `single_prospect_profile` | `structured_json` | 1400 | `prospect`, `work` | `other_prospects`, `owner_private_notes`, `full_email_history` |
-| `outreach` | `owner_tone_and_rules`, `owner_style_edits`, `single_product_offer_and_claims`, `single_prospect_memory` | `compact_markdown` | 1200 | `prospect`, `work` | `other_prospects`, `pipeline_totals`, `internal_cost_logs` |
+| `outreach` | `owner_tone_and_rules`, `owner_style_edits`, `single_product_offer_and_claims`, `single_prospect_memory`, `pinned_commitments` | `compact_markdown` | 1200 | `prospect`, `work` | `other_prospects`, `pipeline_totals`, `internal_cost_logs` |
 | `conversation` | `owner_rules`, `single_product_offer_claims_limits`, `single_prospect_memory`, `pinned_commitments`, `loaded_skill` | `compact_markdown` | 1800 | `prospect`, `work` | `other_prospects`, `raw_secrets`, `full_pipeline_transcripts` |
-| `pilot_delivery` | `single_product_delivery_channel`, `single_prospect_pilot_spec`, `owner_approval_record`, `active_pilot_capacity` | `structured_json` | 1000 | `work`, `prospect` | `other_prospects_emails`, `sales_pricing_negotiations`, `raw_secrets` |
+| `pilot_delivery` | `single_product_delivery_channel`, `single_prospect_pilot_spec`, `owner_approval_record`, `active_pilot_capacity`, `pinned_commitments` | `structured_json` | 1000 | `work`, `prospect` | `other_prospects_emails`, `sales_pricing_negotiations`, `raw_secrets` |
 
 Every agent inherits `base.yaml` exclusions (`raw_secrets`, `other_prospects_private_notes`). **Skills** (`registries/skills/*.md`) load on demand only when relevant (Agent Skills 2025 pattern) rather than inflating every step.
 
