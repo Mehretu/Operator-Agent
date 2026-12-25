@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from .config import Settings
+from .pretty_log import log_block, log_sep
 from .server import OperatorFrontDoor
 
 
@@ -42,7 +43,8 @@ class RelayPoller:
             "method": "tools/call",
             "params": {"name": tool, "arguments": args},
         }
-        resp = client.post(self.relay_url, json=payload, headers=self.headers, timeout=timeout_s)
+        timeout = httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0)
+        resp = client.post(self.relay_url, json=payload, headers=self.headers, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
         if "error" in data:
@@ -55,11 +57,34 @@ class RelayPoller:
             return json.loads(content[0]["text"])
         return result
 
+    def _send_reply_with_retry(self, reply_client: httpx.Client, message_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Retry transient network/TLS timeouts when posting endpoint_reply (safe: first answer wins)."""
+        last_exc: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                if attempt == 1:
+                    return self._call_relay(reply_client, "endpoint_reply", {"message_id": message_id, **body}, timeout_s=15.0)
+                # Retry on a brand-new connection in case the pooled socket went stale
+                with httpx.Client(http2=False) as fresh:
+                    return self._call_relay(fresh, "endpoint_reply", {"message_id": message_id, **body}, timeout_s=20.0)
+            except Exception as exc:
+                last_exc = exc
+                log_block("ERR", f"endpoint_reply attempt {attempt}/3 failed for {message_id}: {type(exc).__name__}: {exc}")
+                time.sleep(0.5 * attempt)
+        assert last_exc is not None
+        raise last_exc
+
     def handle_item(self, reply_client: httpx.Client, item: dict[str, Any]) -> None:
         message_id = item.get("message_id")
         if not message_id:
             return
         kind = item.get("kind")
+        t0 = time.monotonic()
+        tool_label = item.get("tool") or item.get("name") or kind
+        log_sep()
+        log_block("RELAY", f"← INCOMING  id={message_id}  kind={kind}  tool={tool_label}")
+
+        # Step 1: Run local handler (catch handler bugs separately from reply network timeouts!)
         try:
             if kind == "health":
                 out = self.door.call_tool("describe", {})
@@ -72,14 +97,20 @@ class RelayPoller:
                 out = self.door.call_tool("deliver", payload, webhook_id=str(message_id))
             else:
                 out = {"ok": True, "ignored_kind": kind}
-            self._call_relay(reply_client, "endpoint_reply", {"message_id": message_id, "output": out}, timeout_s=15.0)
+            reply_body: dict[str, Any] = {"output": out}
         except Exception as exc:
-            self._call_relay(
-                reply_client,
-                "endpoint_reply",
-                {"message_id": message_id, "error": {"code": "handler_error", "message": str(exc)[:500]}},
-                timeout_s=15.0,
-            )
+            ms = int((time.monotonic() - t0) * 1000)
+            log_block("ERR", f"!! HANDLER ERROR  id={message_id}  tool={tool_label}  {ms}ms  {exc}")
+            reply_body = {"error": {"code": "handler_error", "message": str(exc)[:500]}}
+
+        # Step 2: Send reply back over Relay with retries (never send handler_error for a network hiccup!)
+        try:
+            ack = self._send_reply_with_retry(reply_client, str(message_id), reply_body)
+            ms = int((time.monotonic() - t0) * 1000)
+            log_block("OK", f"→ REPLIED   id={message_id}  tool={tool_label}  {ms}ms  ack={ack.get('status', 'ok')}")
+        except Exception as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            log_block("ERR", f"!! REPLY FAILED   id={message_id}  tool={tool_label}  {ms}ms  {exc}")
 
     def run_forever(self) -> None:
         self._running = True
@@ -90,19 +121,35 @@ class RelayPoller:
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGTERM, _stop)
 
-        print(f"Relay poller started -> {self.relay_url} (Ctrl+C to stop)")
-        with httpx.Client() as poll_client, httpx.Client() as reply_client:
+        log_block("RELAY", f"STARTED -> {self.relay_url} (polling every 20s; Ctrl+C to stop)")
+        polls = 0
+        with httpx.Client(http2=False) as poll_client, httpx.Client(http2=False) as reply_client:
+            # Pre-warm reply TCP/TLS socket with a read-only initialize ping (never pops inbox items!)
+            try:
+                reply_client.post(
+                    self.relay_url,
+                    json={"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "mehretu-operator-agent", "version": "0.1.0"}, "capabilities": {}}},
+                    headers=self.headers,
+                    timeout=httpx.Timeout(10.0),
+                )
+                log_block("OK", "reply connection pre-warmed")
+            except Exception as exc:
+                log_block("RELAY", f"pre-warm skipped ({type(exc).__name__})", color="DIM")
+
             while self._running:
                 try:
+                    polls += 1
                     res = self._call_relay(poll_client, "endpoint_inbox_next", {"wait_s": 20}, timeout_s=30.0)
                     items = res.get("items") or ([res["item"]] if res.get("item") else [])
                     if not items and res.get("message_id"):
                         items = [res]
+                    if not items and polls % 3 == 0:
+                        log_block("RELAY", f"waiting... (polls={polls}, inbox empty)", color="DIM")
                     for item in items:
                         self.handle_item(reply_client, item)
                 except KeyboardInterrupt:
                     break
                 except Exception as exc:
-                    print(f"[relay] transient error: {exc}")
+                    log_block("ERR", f"transient relay error: {exc}")
                     time.sleep(1.5)
-        print("Relay poller stopped cleanly.")
+        log_block("RELAY", "STOPPED cleanly.")

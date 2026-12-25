@@ -40,6 +40,25 @@ class WorldMcpClient:
         self.kill_switch = kill_switch
         self._rpc_id = 0
 
+    def list_tools(self, timeout_s: float = 15.0) -> list[dict[str, Any]]:
+        """Inspect all available tool names & JSON Schemas on world.mcp_url (read-only discovery)."""
+        if _is_expired(self.expires_at):
+            raise WorldClientError(f"Blocked tools/list: operator_token expired at {self.expires_at}.")
+        self._rpc_id += 1
+        payload = {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}
+        headers = {
+            "Authorization": f"Bearer {self.operator_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        print("[world <-] tools/list (read-only discovery)", flush=True)
+        with httpx.Client(timeout=timeout_s) as client:
+            resp = client.post(self.mcp_url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        print(f"[world ->] tools/list status={resp.status_code}", flush=True)
+        return list((data.get("result") or {}).get("tools") or [])
+
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *, is_write: bool = True, timeout_s: float = 15.0) -> dict[str, Any]:
         if is_write and self.kill_switch.is_engaged():
             raise WorldClientError(f"Blocked world write '{name}': kill switch is engaged after stop.")
@@ -58,10 +77,12 @@ class WorldMcpClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
+        print(f"[world <-] tool={name} write={is_write}", flush=True)
         with httpx.Client(timeout=timeout_s) as client:
             resp = client.post(self.mcp_url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
+        print(f"[world ->] tool={name} status={resp.status_code}", flush=True)
         if "error" in data:
             raise WorldClientError(f"World tool '{name}' failed: {data['error']}")
         result = data.get("result") or {}

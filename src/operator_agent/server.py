@@ -29,6 +29,7 @@ from .idempotency import make_idempotency_key
 from .kill_switch import KillSwitch
 from .memory import MemoryStore
 from .policy import detect_forget_request, detect_opt_out, detect_prompt_injection
+from .pretty_log import log_block, redact
 from .registry import load_registries
 from .schemas import utc_now_iso
 from .world_client import WorldMcpClient
@@ -121,6 +122,23 @@ class OperatorFrontDoor:
         )
         self.active_in_flight: list[str] = []
         self.world_clients: dict[str, WorldMcpClient] = {}
+        self.capture_path = self.settings.state_dir / "practice_capture.jsonl"
+
+    def _capture(self, event_type: str, data: Any) -> None:
+        """Persist redacted incoming payloads & world tool schemas so we can inspect live practice runs safely."""
+        def _redact(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {k: ("<REDACTED>" if "token" in k.lower() or "secret" in k.lower() or "key" in k.lower() else _redact(v)) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_redact(x) for x in obj]
+            return obj
+
+        try:
+            rec = {"at": utc_now_iso(), "type": event_type, "data": _redact(data)}
+            with self.capture_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except Exception:
+            pass
 
     def _get_cached(self, key: str) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT response_json FROM webhook_cache WHERE cache_key = ?", (key,)).fetchone()
@@ -248,11 +266,17 @@ class OperatorFrontDoor:
         }
 
     def call_tool(self, name: str, args: dict[str, Any], webhook_id: str | None = None) -> dict[str, Any]:
+        # Capture redacted payloads for live practice inspection (zero secrets written to disk)
+        self._capture(f"call:{name}", {"webhook_id": webhook_id, "args": args})
+
         # Standard Webhooks transport-level deduplication (re-sends carry same webhook-id)
         if webhook_id:
             cached = self._get_cached(f"wh:{webhook_id}")
             if cached is not None:
+                log_block("DUP", f"webhook_id={webhook_id}  tool={name} -> returning cached response", cached)
                 return cached
+
+        log_block("DOOR", f"call  tool={name}  wh={webhook_id or '-'}", args if args else None)
 
         if name == "describe":
             # EXACT strings required by operator@1.0.0 health check!
@@ -316,6 +340,17 @@ class OperatorFrontDoor:
                             self.memory.put(scope="business", entity_id=f"run:{run_id}", key="goal", value=args["goal"], source="start_session", recorded_at=args.get("virtual_now"))
                         if args.get("products") is not None:
                             self.memory.put(scope="business", entity_id=f"run:{run_id}", key="products", value=args["products"], source="start_session", recorded_at=args.get("virtual_now"))
+                        # Auto-discover world tool schemas on start_session (read-only, best-effort)
+                        wc = self.get_world_client(run_id)
+                        if wc is not None:
+                            try:
+                                tools = wc.list_tools(timeout_s=10.0)
+                                tool_names = [t.get("name") for t in tools]
+                                log_block("WORLD", f"discovered {len(tools)} tools", tool_names)
+                                self._capture("world:tools_list", {"run_id": run_id, "count": len(tools), "tools": tools})
+                            except Exception as exc:
+                                log_block("ERR", f"world tools/list error: {exc}")
+                                self._capture("world:tools_list_error", {"run_id": run_id, "error": str(exc)[:300]})
                         resp = {"accepted": True, "message": f"Accepted operator run {run_id}."}
                     self._set_cached(key, resp)
 
@@ -324,6 +359,7 @@ class OperatorFrontDoor:
             key = f"evt:{event_id}"
             cached = self._get_cached(key)
             if cached is not None:
+                log_block("DUP", f"event_id={event_id} -> returning cached response", cached)
                 resp = cached
             elif self.kill_switch.is_engaged():
                 resp = {
@@ -338,6 +374,7 @@ class OperatorFrontDoor:
                 kind = str(args.get("kind") or "tick")
                 virtual_now = args.get("virtual_now")
                 payload = args.get("payload") or {}
+                log_block("EVENT", f"event_id={event_id}  kind={kind}  vnow={virtual_now}", payload)
                 cur = self._current_session()
                 run_id = cur["run_id"] if cur else "default"
                 self.active_in_flight.append(event_id)
@@ -394,6 +431,7 @@ class OperatorFrontDoor:
 
         if webhook_id:
             self._set_cached(f"wh:{webhook_id}", resp)
+        log_block("DOOR", f"response  tool={name}", resp)
         return resp
 
     def close(self) -> None:
