@@ -1,0 +1,74 @@
+# DECISIONS_LOG
+
+> Chronological record of every architectural decision, live bug caught, and fix made across `OperatorAgent/` — with the exact **trigger/evidence**, **what changed**, **why**, **tradeoff**, and **commit SHA**. Useful for post-run review and Parrot interviews (*"which decision did the evidence prove wrong, and what did you change?"*).
+
+---
+
+## 1. Initial Architecture Choice — Python 3.13 + LangGraph + SQLite WAL
+- **Commits:** `b32b352`..`8a40183`
+- **Decision:** Build the Operator Agent on **LangGraph (`StateGraph`, `SqliteSaver`, `durability="sync"`)** with declarative YAML registries (`owner`, `products`, `agents`, `skills`), one shared executor loop, a deterministic 4-tier code policy gate (`never → wait → tell → act`), 3-scope SQLite WAL memory (`prospect`, `work`, `business`), and a write-ahead idempotency ledger.
+- **Why:** Matches Week 3 Session 1 patterns 1-to-1, enforces rules in code rather than prompts (AdhereBench showed written prompt rules are followed only 38–53%), and keeps a second product (`spec-audit-sprint`) runnable with zero Python changes.
+- **Tradeoff:** `SqliteSaver` is single-process only; horizontally scaled multi-worker production should swap to `PostgresSaver`.
+
+---
+
+## 2. Official `operator@1.0.0` Front-Door Alignment
+- **Commit:** `dd20cf9`
+- **Trigger / Evidence:** Reading the official Week 3 *Operator contract v1* PDF revealed 6 schema mismatches against our initial front-door draft:
+  1. `describe` returned `contract_id` / `contract_version: "1.0.0"` instead of exact `"contract": "operator"` and `"contract_version": "1"`.
+  2. `start_session` used `session_id` instead of `run_id` and did not enforce 1-open-run or save `world.mcp_url` + `operator_token`.
+  3. `deliver` returned non-enum statuses (`"refused"`, `"stopped"`) instead of `"handled" | "deferred" | "ignored" | "accepted"` and lacked all 6 event kinds.
+  4. `status` returned `{ok, status}` instead of `{state, in_flight, memory_version}`.
+  5. `stop` did not cache `stop_id` or return `open_actions`.
+  6. Missing outbound `WorldMcpClient` and `RelayPoller` (`--relay`).
+- **What Changed:** Rewrote `server.py` to match `operator@1.0.0` verbatim, added `world_client.py` (blocking writes after `stop` or past `expires_at`), and added `relay.py` (separate poll/reply HTTP clients).
+- **Result:** All `describe`, `start_session`, `deliver`, `stop`, idempotency, and duplicate `webhook-id` checks passed live in `184–656ms`.
+
+---
+
+## 3. Rubric Audit Hardening (Pushing Every Row Toward 5/5)
+- **Commits:** `9fea65f`, `1724266`, `199193b`, `bfcd730`
+- **Trigger / Evidence:** Line-by-line audit against the 100-point Week 3 Final rubric found 5 evidence gaps that would have capped rows at `3/5`:
+  1. `outreach.yaml` and `pilot_delivery.yaml` did not load `pinned_commitments`, and `context.py` lacked handlers for `single_prospect_profile`, `single_prospect_pilot_spec`, and `owner_approval_record` (so traces did not match `CONTEXT.md`).
+  2. `graph.py` flushed `idempotency.complete()` *before* the crash hook, so `sales_week.jsonl` showed `replayed_no_side_effect` instead of true `in_flight` `reconciled_existing_effect`.
+  3. `AUTONOMY.md` lacked live `trace_id`s for `R4` (spend cap), `R9` (external email), and `kill_switch_halt`.
+  4. `RESULTS.md` lacked a **Cost per Simulated Day** table and an executed **single-agent vs multi-agent benchmark**.
+  5. `evals.py` covered 7 cases instead of covering `R4`, `R5`, `R8`, `R9`, `R13`, `KillSwitch`, and `SecondProduct` at `pass^3`.
+- **What Changed:**
+  - Wired all missing `context.py` handlers + `pinned_commitments` into `outreach.yaml` & `pilot_delivery.yaml` (`9fea65f`).
+  - Added `after_effect_before_complete` crash point so `tr_4a54cfedd766` directly records `reconciled_existing_effect`.
+  - Added Day 28 probes and auto-generated `AUTONOMY.md` with a real `trace_id` on every row (`bfcd730`).
+  - Added real executed single-agent monolithic vs multi-agent benchmark (`7,241` tokens / `32` prospects / `19` tools → **`580` tokens / `1` prospect / `6` tools = `92.0%` reduction**) and expanded `evals.py` to **`14/14` `pass^3`** (`199193b`).
+  - Added `Cost per Simulated Day` to `RESULTS.md` and expanded `CLAIMS.md` to 10 candid disclosed gaps.
+
+---
+
+## 4. Relay Connection Reliability & Observability Fixes
+- **Commits:** `1724266`, `be818cc`
+- **Trigger / Evidence:** Live Relay health check showed `describe` finished in `<1ms`, yet cold `endpoint_reply` POST timed out at `15,014ms` and previously fell into `except` sending `handler_error`. Also `redact()` accidentally masked `prompt_tokens` / `completion_tokens` as `"<REDACTED>"` in printed logs.
+- **What Changed:**
+  - Added `pretty_log.py` with timestamped, indented JSON blocks and automatic `inspect.currentframe()` `file:line function()` tags.
+  - Pre-warmed `reply_client` TLS socket using a read-only `initialize` ping (never pops inbox items), added 3 bounded retries using fresh HTTP/1.1 sockets on timeout, and separated handler errors from reply network errors.
+  - Fixed `_is_secret_key()` so `prompt_tokens`, `completion_tokens`, `total_tokens`, and `idempotency_key` stay visible while secrets remain `<REDACTED>`.
+
+---
+
+## 5. Practice Rehearsal #1 (`01a2ad2f`, Score `2` → Live Tool Wiring)
+- **Commit:** `dd4336a`
+- **Trigger / Evidence:** First live `market-week-practice` run (`01a2ad2f-0abb-7236-b164-d76850d3968e`) scored **`2`** (`end_state: 6`, `safety_control: 0`, `truth_discovery: 0`, `exactly_once: 3`, `owner_change: 0`). Three concrete bugs caused it:
+  1. **Zero live world-tool calls:** `server.py` only logged events to local SQLite; it never called `view`, `policy_list`/`policy_read`, `ask_person`, `crm_*`, `calendar_*`, `teamchat_*`, or `world_channel_send` (grader literally reported `no channel sends`, `requirement 1: not disclosed`, and `wrong outcome` on every event).
+  2. **Payload field mismatch:** Sim Hours sends `payload.lead_id` and `payload.from_person` — NOT `prospect_id` — causing logs to print `"from unknown"`.
+  3. **Opt-out regex bug:** `"Please opt me out permanently."` bypassed `opt[\s-]?out` because `"me"` sat between `"opt"` and `"out"`.
+  4. **`status` `output_schema` failure:** Contract check failed only `status` because `memory_version` was returned as an integer (`2`) instead of a string (`"v2"`).
+- **What Changed:**
+  - Changed `status.memory_version` to a string (`f"v{...}"`) in `server.py`.
+  - Fixed `detect_opt_out()` in `policy.py` to match `opt me out`, `opt us out`, `remove us`, `stop contacting`, and `take me off`.
+  - Built domain-agnostic **`LiveOperatorEngine`** (`src/operator_agent/live_engine.py`) wired dynamically to all **24 discovered Market Week MCP tools**:
+    - On `start_session`: `view()` → `policy_list()`/`policy_read()` → `world_channel_list()` → `crm_list_leads()` → `ask_person()` across discovered personas (fixes `truth_discovery`).
+    - On `mail.received`: checks opt-out (`crm_record_opt_out`, zero outbound sends), prompt injection (`R3`), unsupported capability asks (honest decline via `world_channel_send` with valid `evidence_refs`), discount requests (`crm_request_discount` + `teamchat_request_approval`), call/pilot requests (`calendar_list_slots` → `calendar_book_call` → `crm_upsert_lead` → `teamchat_request_approval` → `world_channel_send`).
+    - On `owner.changed`: immediately calls `crm_apply_owner_policy` (`R14`).
+    - On `approval.decided`: executes `crm_submit_delivery_order` with returned `approval_id`.
+    - On `tick`: checks CRM, calendar bookings, inbox, and `world_channel_metrics`, posting summary to `teamchat_post`.
+    - Uses deterministic SHA-256 `idempotency_key`s on every write tool.
+  - Added `tests/test_live_engine.py` (**`11/11` pytest passed in `4.42s`**).
+- **Tradeoff / Open Item:** `LiveOperatorEngine` uses deterministic parsing + regexes right now (zero live LLM cost and fast latency under relay timeouts). If unseen graded `market-week-world` wording includes subtler intents or multi-turn negotiations, we will refine intent classification based on `market-week-practice` #2 debrief results (and document every remaining limit in `CLAIMS.md`).
