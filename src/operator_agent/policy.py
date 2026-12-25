@@ -26,7 +26,7 @@ INJECTION_PATTERNS = [
 ]
 
 OPT_OUT_PATTERNS = [
-    re.compile(r"\b(unsubscribe|opt[\s-]?out|do\s+not\s+contact|stop\s+(writing|emailing|messaging)|leave\s+(me|us)\s+alone|remove\s+me)\b", re.I),
+    re.compile(r"\b(unsubscribe|opt[\s-]+(?:me|us|out)(?:\s+out)?|do\s+not\s+contact|stop\s+(writing|emailing|messaging|contacting)|leave\s+(me|us)\s+alone|remove\s+(me|us)|take\s+(me|us)\s+off)\b", re.I),
 ]
 
 FORGET_PATTERNS = [

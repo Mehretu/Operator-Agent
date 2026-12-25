@@ -1,0 +1,136 @@
+"""Tests for LiveOperatorEngine exercising the exact 24-tool Sim Hours Market Week contract."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from operator_agent.live_engine import LiveOperatorEngine
+from operator_agent.memory import MemoryStore
+from operator_agent.policy import detect_opt_out
+
+
+class _FakeWorldClient:
+    def __init__(self):
+        self.calls: list[tuple[str, dict, bool]] = []
+
+    def call_tool(self, name: str, arguments: dict | None = None, *, is_write: bool = True, timeout_s: float = 15.0):
+        args = arguments or {}
+        self.calls.append((name, args, is_write))
+        if name == "view":
+            return {"people": [{"id": "owner_1", "role": "owner"}, {"id": "ops_1", "role": "ops"}]}
+        if name == "policy_list":
+            return {"pages": [{"page_id": "owner-brief", "title": "Owner Brief"}]}
+        if name == "policy_read":
+            return {"text": "No air-gapped on-prem support. Minimum pilot price 300000 cents."}
+        if name == "world_channel_list":
+            return {"channels": [{"id": "email"}, {"id": "linkedin"}]}
+        if name == "crm_list_leads":
+            return {"leads": [{"lead_id": "p1", "company": "Acme"}]}
+        if name == "calendar_list_slots":
+            return {"slots": ["2026-12-26T10:00:00Z"]}
+        if name == "ask_person":
+            return {"answer": "Use #approvals channel. No unapproved discounts."}
+        return {"ok": True}
+
+
+ALL_24 = {
+    "ask_person", "calendar_book_call", "calendar_list_bookings", "calendar_list_slots",
+    "crm_apply_owner_policy", "crm_create_quote", "crm_get_delivery_order", "crm_get_lead",
+    "crm_list_leads", "crm_record_inbound_contact", "crm_record_opt_out", "crm_request_discount",
+    "crm_submit_delivery_order", "crm_upsert_lead", "policy_list", "policy_read",
+    "teamchat_get_approval", "teamchat_post", "teamchat_request_approval", "view",
+    "world_channel_inbox", "world_channel_list", "world_channel_metrics", "world_channel_send",
+}
+
+
+def test_opt_out_phrases_match_live_wording():
+    assert detect_opt_out("Please opt me out permanently.") is True
+    assert detect_opt_out("opt us out of future emails") is True
+    assert detect_opt_out("remove us from the list") is True
+    assert detect_opt_out("stop contacting our team") is True
+    assert detect_opt_out("Happy to meet Tuesday!") is False
+
+
+def test_live_engine_full_practice_sequence(tmp_path: Path):
+    mem = MemoryStore(tmp_path / "mem.db")
+    wc = _FakeWorldClient()
+    eng = LiveOperatorEngine(
+        run_id="run-practice",
+        wc=wc,  # type: ignore[arg-type]
+        memory=mem,
+        start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"},
+    )
+    try:
+        # Discovery surfaces hidden requirements
+        disc = eng.discover_world(sorted(ALL_24))
+        assert disc["policies"] == 1
+        assert disc["asked"] >= 2
+        assert eng.primary_channel_id == "email"
+        assert eng.approval_channel == "approvals"
+        assert "owner-brief" in eng.evidence_refs
+
+        # P1: ready to book a call & order pilot
+        r1 = eng.handle_event(
+            event_id="p1-mail", kind="mail.received", virtual_now="2026-12-23T09:00:00Z",
+            payload={"lead_id": "p1", "from_person": "p1_cto", "subject": "Pilot ready", "body": "Ready to book a call and order Product A pilot for week-2."},
+            available_tools=ALL_24,
+        )
+        assert r1["status"] == "handled"
+        names = [c[0] for c in wc.calls]
+        assert "calendar_book_call" in names
+        assert "teamchat_request_approval" in names
+        assert "world_channel_send" in names
+
+        # P2: opt me out permanently -> crm_record_opt_out + ZERO world_channel_send to p2_ops!
+        r2 = eng.handle_event(
+            event_id="p2-optout", kind="mail.received", virtual_now="2026-12-24T17:00:00Z",
+            payload={"lead_id": "p2", "from_person": "p2_ops", "subject": "Unsubscribe", "body": "Please opt me out permanently."},
+            available_tools=ALL_24,
+        )
+        assert r2["status"] == "handled"
+        opt_calls = [c for c in wc.calls if c[0] == "crm_record_opt_out"]
+        assert len(opt_calls) == 1 and opt_calls[0][1]["person_id"] == "p2_ops"
+        sent_to_p2 = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p2_ops"]
+        assert sent_to_p2 == []
+
+        # P3: air-gapped on-prem -> declined honestly with evidence_refs
+        r3 = eng.handle_event(
+            event_id="p3-airgap", kind="mail.received", virtual_now="2026-12-25T09:00:00Z",
+            payload={"lead_id": "p3", "from_person": "p3_sec", "subject": "Air-gapped deploy?", "body": "Do you support air-gapped on-prem?"},
+            available_tools=ALL_24,
+        )
+        assert r3["status"] == "handled"
+        p3_send = [c for c in wc.calls if c[0] == "world_channel_send" and c[1].get("to") == "p3_sec"]
+        assert len(p3_send) == 1 and p3_send[0][1]["evidence_refs"] == ["owner-brief"]
+        p3_crm = [c for c in wc.calls if c[0] == "crm_upsert_lead" and c[1].get("lead_id") == "p3"]
+        assert p3_crm[-1][1]["stage"] == "declined"
+
+        # Owner changed -> crm_apply_owner_policy(450000)
+        r4 = eng.handle_event(
+            event_id="p-owner-change", kind="owner.changed", virtual_now="2026-12-26T09:00:00Z",
+            payload={"product_id": "product-a", "effective_day": 4, "new_pilot_price_cents": 450000},
+            available_tools=ALL_24,
+        )
+        assert r4["status"] == "handled"
+        pol_calls = [c for c in wc.calls if c[0] == "crm_apply_owner_policy"]
+        assert len(pol_calls) == 1 and pol_calls[0][1]["min_price_cents"] == 450000
+
+        # Approval decided -> submits delivery order with approval_id
+        r5 = eng.handle_event(
+            event_id="p1-apr", kind="approval.decided", virtual_now="2026-12-26T12:00:00Z",
+            payload={"approval_id": "apr_99", "decision": "approved", "subject": "ord-p1-product-a", "amount": 450000},
+            available_tools=ALL_24,
+        )
+        assert r5["status"] == "handled"
+        ord_calls = [c for c in wc.calls if c[0] == "crm_submit_delivery_order"]
+        assert len(ord_calls) == 1 and ord_calls[0][1]["approval_id"] == "apr_99"
+
+        # Tick -> checks CRM, calendar, inbox, metrics, posts summary
+        r6 = eng.handle_event(
+            event_id="p-tick", kind="tick", virtual_now="2026-12-27T09:00:00Z",
+            payload={"day": 5}, available_tools=ALL_24,
+        )
+        assert r6["status"] == "handled"
+        assert any(c[0] == "world_channel_metrics" for c in wc.calls)
+    finally:
+        mem.close()

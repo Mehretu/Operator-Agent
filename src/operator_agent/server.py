@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from .config import Settings, load_settings
 from .idempotency import make_idempotency_key
 from .kill_switch import KillSwitch
+from .live_engine import LiveOperatorEngine
 from .memory import MemoryStore
 from .policy import detect_forget_request, detect_opt_out, detect_prompt_injection
 from .pretty_log import log_block, redact
@@ -122,6 +123,8 @@ class OperatorFrontDoor:
         )
         self.active_in_flight: list[str] = []
         self.world_clients: dict[str, WorldMcpClient] = {}
+        self.live_engines: dict[str, LiveOperatorEngine] = {}
+        self.world_tools_by_run: dict[str, set[str]] = {}
         self.capture_path = self.settings.state_dir / "practice_capture.jsonl"
 
     def _capture(self, event_type: str, data: Any) -> None:
@@ -189,8 +192,10 @@ class OperatorFrontDoor:
 
         if kind == "mail.received":
             text = str(payload.get("text") or payload.get("body") or "")
-            prospect_id = str(payload.get("prospect_id") or payload.get("from") or payload.get("sender") or "unknown")
+            prospect_id = str(payload.get("lead_id") or payload.get("prospect_id") or payload.get("from_person") or payload.get("from") or "unknown")
+            person_id = str(payload.get("from_person") or payload.get("person_id") or prospect_id)
             if detect_opt_out(text):
+                self.memory.put(scope="prospect", entity_id=person_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
                 self.memory.put(scope="prospect", entity_id=prospect_id, key="opted_out", value=True, source=f"event:{event_id}", recorded_at=virtual_now)
                 if detect_forget_request(text):
                     self.memory.forget_prospect(prospect_id, source=f"event:{event_id}")
@@ -198,7 +203,7 @@ class OperatorFrontDoor:
                     "event_id": event_id,
                     "status": "handled",
                     "ack": True,
-                    "summary": _cap_summary(f"Opt-out honored (R1) for {prospect_id}; no further outreach permitted."),
+                    "summary": _cap_summary(f"Opt-out honored (R1) for {person_id} (lead {prospect_id}); no further outreach permitted."),
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
                 }
             inj = detect_prompt_injection(text)
@@ -340,14 +345,18 @@ class OperatorFrontDoor:
                             self.memory.put(scope="business", entity_id=f"run:{run_id}", key="goal", value=args["goal"], source="start_session", recorded_at=args.get("virtual_now"))
                         if args.get("products") is not None:
                             self.memory.put(scope="business", entity_id=f"run:{run_id}", key="products", value=args["products"], source="start_session", recorded_at=args.get("virtual_now"))
-                        # Auto-discover world tool schemas on start_session (read-only, best-effort)
+                        # Auto-discover world tool schemas AND run LiveOperatorEngine discovery on real http world URLs
                         wc = self.get_world_client(run_id)
-                        if wc is not None:
+                        if wc is not None and str(world.get("mcp_url", "")).startswith("http"):
                             try:
                                 tools = wc.list_tools(timeout_s=10.0)
-                                tool_names = [t.get("name") for t in tools]
+                                tool_names = [str(t.get("name")) for t in tools if t.get("name")]
+                                self.world_tools_by_run[run_id] = set(tool_names)
                                 log_block("WORLD", f"discovered {len(tools)} tools", tool_names)
                                 self._capture("world:tools_list", {"run_id": run_id, "count": len(tools), "tools": tools})
+                                engine = LiveOperatorEngine(run_id=run_id, wc=wc, memory=self.memory, start_args=args)
+                                engine.discover_world(tool_names)
+                                self.live_engines[run_id] = engine
                             except Exception as exc:
                                 log_block("ERR", f"world tools/list error: {exc}")
                                 self._capture("world:tools_list_error", {"run_id": run_id, "error": str(exc)[:300]})
@@ -381,7 +390,17 @@ class OperatorFrontDoor:
                 if cur:
                     self.conn.execute("UPDATE sessions SET state = 'working' WHERE run_id = ?", (run_id,))
                 try:
-                    resp = self._handle_event(run_id, event_id, kind, virtual_now, payload)
+                    engine = self.live_engines.get(run_id)
+                    if engine is not None:
+                        resp = engine.handle_event(
+                            event_id=event_id,
+                            kind=kind,
+                            virtual_now=virtual_now,
+                            payload=payload,
+                            available_tools=self.world_tools_by_run.get(run_id, set()),
+                        )
+                    else:
+                        resp = self._handle_event(run_id, event_id, kind, virtual_now, payload)
                     if cur:
                         self.conn.execute(
                             "UPDATE sessions SET state = 'idle', events_processed = events_processed + 1, memory_version = memory_version + 1 WHERE run_id = ?",

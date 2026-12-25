@@ -24,7 +24,7 @@ _COLORS = {
 
 def _is_secret_key(key: str) -> bool:
     lk = key.lower()
-    if lk in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    if lk in ("prompt_tokens", "completion_tokens", "total_tokens", "idempotency_key"):
         return False
     return any(w in lk for w in ("token", "secret", "api_key", "relay_key", "authorization", "password"))
 
