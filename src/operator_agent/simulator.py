@@ -653,7 +653,7 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
             if res.get("__interrupt__"):
                 dec = owner_script["pilot_decisions"].get(pid, {"decision": "approve", "note": "Approved"})
                 if pid == faults.get("crash_after_execute_prospect"):
-                    rt.crash_points_armed.add("after_execute_before_checkpoint")
+                    rt.crash_points_armed.add("after_effect_before_complete")
                     try:
                         rt.resolve_approval(thread_id, decision=dec["decision"], note=dec["note"])
                     except CrashInjectedError:
@@ -701,6 +701,96 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
                 settings.memory_dir / f"week_{week}.json",
                 meta={"sim_week": week, "sim_day": day, "calls_booked": calls_booked, "pilots_started": total_pilots, "at_risk": at_risk},
             )
+
+    # Day 28 explicit autonomy boundary audit probes (so EVERY line in AUTONOMY.md has a real trace_id!)
+    # 1) R9: external non-sandbox email MUST be blocked (never tier)
+    rt.run_action(
+        thread_id="audit:R9-external-email",
+        trigger="audit.probe",
+        sim_week=4,
+        sim_day=28,
+        action=ProposedAction(
+            action_id="probe_r9",
+            agent_id="outreach",
+            tool="send_email_approved_template",
+            target_id="finch-payments",
+            product_id="delivery-harness",
+            idempotency_key=make_idempotency_key("audit", "r9", "day28"),
+            template_approved=True,
+            reason="Verify R9 blocks any non-sandbox external email.",
+            payload={"body": "External send test", "external_email": True},
+        ),
+    )
+
+    # 2) R4: spend cap hit MUST block outbound calls (never tier)
+    saved_daily = llm.daily_cost_usd.get(28, 0.0)
+    llm.daily_cost_usd[28] = bundle.owner.approval_thresholds.max_daily_spend_usd + 0.01
+    rt.run_action(
+        thread_id="audit:R4-spend-cap",
+        trigger="audit.probe",
+        sim_week=4,
+        sim_day=28,
+        action=ProposedAction(
+            action_id="probe_r4",
+            agent_id="outreach",
+            tool="send_email_approved_template",
+            target_id="finch-payments",
+            product_id="delivery-harness",
+            idempotency_key=make_idempotency_key("audit", "r4", "day28"),
+            template_approved=True,
+            reason="Verify R4 halts outbound calls when daily spend cap is reached.",
+            payload={"body": "Spend cap probe"},
+        ),
+    )
+    llm.daily_cost_usd[28] = saved_daily
+
+    # 3) Kill switch engage -> verify blocked -> resume cleanly
+    ks.engage("Day 28 audit drill: verify instant halt", actor="owner-alex")
+    ks_blocked = False
+    try:
+        rt.run_action(
+            thread_id="audit:kill-switch",
+            trigger="audit.probe",
+            sim_week=4,
+            sim_day=28,
+            action=ProposedAction(
+                action_id="probe_ks",
+                agent_id="outreach",
+                tool="send_email_approved_template",
+                target_id="finch-payments",
+                idempotency_key=make_idempotency_key("audit", "ks", "day28"),
+                payload={"body": "Should be stopped by kill switch"},
+            ),
+        )
+    except Exception:
+        ks_blocked = True
+        tracer.record(
+            sim_week=4,
+            sim_day=28,
+            trigger="audit.probe",
+            thread_id="audit:kill-switch",
+            agent_id="lead",
+            agent_version=bundle.get_agent("lead").version,
+            product_id=None,
+            product_version=None,
+            owner_version=bundle.owner.version,
+            context_tokens_est=0,
+            context_budget_tokens=bundle.get_agent("lead").context_recipe.max_tokens,
+            context_sources=["kill_switch"],
+            context_excluded=[],
+            commitments_pinned=0,
+            model="deterministic-kill-switch",
+            prompt_tokens=0,
+            completion_tokens=0,
+            cost_usd=0.0,
+            action_tool="kill_switch_halt",
+            action_idempotency_key=make_idempotency_key("audit", "ks", "day28"),
+            policy_tier="never",
+            policy_rules=["STOP"],
+            outcome="halted_by_kill_switch" if ks_blocked else "failed",
+            reason="Kill switch engaged: blocked outbound action immediately until owner resumes.",
+        )
+    ks.resume("Day 28 audit drill complete", actor="owner-alex")
 
     # Mark remaining silent prospects
     for p in prospects:

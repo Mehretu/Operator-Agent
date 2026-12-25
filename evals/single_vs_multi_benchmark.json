@@ -1,0 +1,15 @@
+{
+  "single_agent_monolithic": {
+    "prompt_tokens_est": 7241,
+    "prospects_visible": 32,
+    "tools_exposed": 19,
+    "cross_prospect_leak_surface": true
+  },
+  "multi_agent_outreach_step": {
+    "prompt_tokens_est": 580,
+    "prospects_visible": 1,
+    "tools_exposed": 6,
+    "cross_prospect_leak_surface": false
+  },
+  "token_reduction_pct": 92.0
+}

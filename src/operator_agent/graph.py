@@ -133,6 +133,10 @@ class OperatorRuntime:
             prospect_id=state.get("prospect_id"),
             product=product,
             loaded_skill_name=action.payload.get("skill"),
+            extra={
+                "spec_summary": action.payload.get("spec_summary"),
+                "owner_approved": action.owner_approved,
+            },
         )
         draft_count = int(state.get("draft_count", 0)) + 1
 
@@ -332,6 +336,9 @@ class OperatorRuntime:
                 outcome = "executed_after_reconcile"
         else:
             result = self._run_side_effect(action, product, state)
+            if "after_effect_before_complete" in self.crash_points_armed:
+                self.crash_points_armed.discard("after_effect_before_complete")
+                raise CrashInjectedError("Simulated crash AFTER side effect BEFORE idempotency.complete() — row remains in_flight.")
             self.idempotency.complete(action.idempotency_key, result)
             outcome = "executed"
 
