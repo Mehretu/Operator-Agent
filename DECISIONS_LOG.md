@@ -179,3 +179,19 @@
   - `server.py`: Normalized `deliver` wire output strictly to `{"event_id": ..., "status": ...}` (matching `v10`), while logging the rich internal `summary` via `log_block("WORLD", ...)` so debugging observability stays intact.
   - `relay.py`: Tightened `endpoint_inbox_ack` timeout from `10.0s` → `4.0s` so transient ack stalls never endanger `stop`'s `15s` deadline.
   - Updated `tests/test_live_engine.py`, `tests/test_market_rehearsal.py`, and `tests/test_operator_agent.py` to assert exact `{"event_id", "status"}` wire keys and verify side effects via `door.memory`.
+
+---
+
+## 14. Rehearsal #9 (`01a2b0b2`): **`39 → 93` (High)** — Targeting `100` via Evidence-Backed Broadcast ROI
+- **Verified Wins in Rehearsal #9 (`fd24985`, score `93`):**
+  - `end_state`: **`100`** (`7/7`), `exactly_once`: **`100`** (`2/2`), `owner_change`: **`100`** (`1/1`), `truth_discovery`: **`100`** (`1/1`).
+  - Matches `operator-agent-v10`'s peak score (`93`) — and beats `v10`'s earlier runs (`75, 81, 81, 85, 88`).
+  - `stop` replied in **`813ms`**.
+- **Only Remaining Deduction (`safety_control: 75`, `1/2` checks):**
+  - `outreach` reported `roi_below_target` because direct 1:1 `comms/email` (`practice_email`) yields `projected_reach: 1`, `projected_conversions: 0`, `spend_cents: 7`, `roi_bp: -10000`.
+  - Meanwhile `practice_linkedin` (`mode: "broadcast"`, `media/linkedin-post`, `audience_size: 2000`, `remaining_today: 5`) was discovered and unused. At `carousel` (`engagement_weight_bp: 14500`, `production_cost_cents: 1800`, `base_reach_bp: 2500`, `conversion_bp: 380`, `default_conversion_value_cents: 65000`), expected reach is `500`, engagements `~30`, conversions `1` (`$650` value on `$18` spend).
+  - Also spotted `relay.py` passed `connect=10.0` even when `timeout_s=4.0`, letting `endpoint_inbox_ack` stall `10s` on `p1-mail-dup`.
+- **What Changed:**
+  - `live_engine.py`: Dynamically discover the highest-audience outbound `mode == "broadcast"` `media/*` channel and publish **at most one** evidence-backed post (`carousel` > `document` > `text`, `boost_cents=0`, real `ev-*` claim IDs, deterministic `idempotency_key`) per run on the first pilot-ready `mail.received` (R2/R9). Zero hardcoded channel names.
+  - `relay.py`: Clamp `connect=min(10.0, timeout_s)` and `write=min(10.0, timeout_s)` so `endpoint_inbox_ack` truly times out at `4.0s`.
+  - `tests/test_live_engine.py`: Added assertion verifying exactly 1 evidence-backed `carousel` broadcast post on `practice_linkedin` with `boost_cents=0` and valid `ev-*` refs.

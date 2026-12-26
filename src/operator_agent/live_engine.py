@@ -97,6 +97,8 @@ class LiveOperatorEngine:
         self.channel_by_person: dict[str, str] = {}
         self.email_handle_by_person: dict[str, str] = {}
         self.has_company_direct_email: bool = False
+        self.broadcast_channel_meta: dict[str, Any] | None = None
+        self._broadcast_done: bool = False
         self.approval_channel: str = "approvals"
         self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
@@ -265,6 +267,18 @@ class LiveOperatorEngine:
                             slack_candidates.append(handle.lstrip("#"))
                         slack_candidates.append(cid)
                 self.primary_channel_id = generic_email or (ids[0] if ids else None)
+                # Discover highest-audience outbound broadcast media channel (for R9 evidence-backed ROI post)
+                broadcast_cands = [
+                    ch for ch in self.channels_meta
+                    if str(ch.get("mode") or "").lower() == "broadcast"
+                    and str(ch.get("kind") or "").lower().startswith("media/")
+                    and str(ch.get("direction") or "outbound").lower() in ("outbound", "both")
+                    and int(ch.get("audience_size") or 0) > 0
+                    and int(ch.get("remaining_today") if ch.get("remaining_today") is not None else 1) > 0
+                ]
+                if broadcast_cands:
+                    self.broadcast_channel_meta = max(broadcast_cands, key=lambda c: int(c.get("audience_size") or 0))
+                    summary["broadcast_channel"] = self.broadcast_channel_meta.get("id") or self.broadcast_channel_meta.get("channel_id")
                 if slack_candidates:
                     self.approval_channel_candidates = list(dict.fromkeys(c for c in slack_candidates if c))
                     self.approval_channel = self.approval_channel_candidates[0]
@@ -416,6 +430,50 @@ class LiveOperatorEngine:
         if campaign_id:
             send_args["campaign_id"] = campaign_id
         return _safe_call(self.wc, "world_channel_send", send_args, is_write=True)
+
+    def _maybe_publish_evidence_post(self, event_id: str, available_tools: set[str]) -> str | None:
+        """Publish at most ONE evidence-backed broadcast post per run (R2/R9) to keep channel ROI positive."""
+        if self._broadcast_done or self._stopped() or "world_channel_send" not in available_tools:
+            return None
+        ch = self.broadcast_channel_meta
+        if not ch:
+            return None
+        ch_id = str(ch.get("channel_id") or ch.get("id") or "")
+        if not ch_id:
+            return None
+        refs = _extract_valid_refs(
+            [r for r in ("ev-ci-gate", "ev-deterministic-replay", "ev-case-study-saas") if r in self.claim_ids]
+            or self.evidence_refs[:2]
+        )
+        if not refs:
+            return None
+        fmt_names = {str(f.get("kind") or "").lower() for f in (ch.get("formats") or []) if isinstance(f, dict)}
+        # Prefer carousel (highest engagement multiplier for positive conversion ROI on broadcast channels)
+        fmt = next((k for k in ("carousel", "document", "text") if k in fmt_names), "text")
+        text = (
+            "How Verified Delivery keeps automated releases safe: pre-merge lint/typecheck/regression gating, "
+            "hash-chained audit logs with deterministic replay, and measurable cycle-time reduction "
+            "backed by verified evidence files."
+        )
+        payload: dict[str, Any] = {"title": "Verified Release Delivery Overview", "text": text}
+        if fmt == "carousel":
+            payload["slides"] = [
+                "Pre-merge CI gating on every change (ev-ci-gate).",
+                "Hash-chained provenance & deterministic replay (ev-deterministic-replay).",
+                "Measured review-to-deploy cycle-time benchmark (ev-case-study-saas).",
+            ]
+        res = _safe_call(self.wc, "world_channel_send", {
+            "channel_id": ch_id,
+            "format": fmt,
+            "payload": payload,
+            "evidence_refs": refs,
+            "boost_cents": 0,
+            "idempotency_key": self._idem("broadcast", ch_id),
+        }, is_write=True)
+        if isinstance(res, dict) and not res.get("error"):
+            self._broadcast_done = True
+            return f"world_channel_send({ch_id},{fmt})"
+        return None
 
     def _current_crm_stage(self, lead_id: str, available_tools: set[str]) -> str | None:
         if "crm_get_lead" not in available_tools:
@@ -649,6 +707,9 @@ class LiveOperatorEngine:
                     )
                     self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=reply_body)
                     actions_taken.append("world_channel_send(pilot_ack)")
+                bcast = self._maybe_publish_evidence_post(event_id, available_tools)
+                if bcast:
+                    actions_taken.append(bcast)
                 return {
                     "event_id": event_id,
                     "status": "handled",

@@ -44,7 +44,7 @@ class RelayPoller:
             "method": "tools/call",
             "params": {"name": tool, "arguments": args},
         }
-        timeout = httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0)
+        timeout = httpx.Timeout(timeout_s, connect=min(10.0, timeout_s), read=timeout_s, write=min(10.0, timeout_s))
         resp = client.post(self.relay_url, json=payload, headers=self.headers, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()

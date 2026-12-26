@@ -33,6 +33,7 @@ class _FakeWorldClient:
                 {"id": "p3_sec_email", "owner": "person:p3_sec", "kind": "comms/email", "handle": "victor@alderstudio.example"},
                 {"id": "p_owner_slack", "owner": "person:p_owner", "kind": "comms/slack", "handle": "#practice-approvals"},
                 {"id": "practice_email", "owner": "component:brand_growth", "kind": "comms/email", "handle": "sandbox@verifieddelivery.example"},
+                {"id": "practice_linkedin", "owner": "component:brand_growth", "kind": "media/linkedin-post", "mode": "broadcast", "direction": "outbound", "handle": "@verified-delivery-sandbox", "audience_size": 2000, "remaining_today": 5, "formats": [{"kind": "text", "production_cost_cents": 400}, {"kind": "carousel", "production_cost_cents": 1800}]},
             ]}
         if name == "crm_get_lead":
             lid = args.get("lead_id")
@@ -122,6 +123,11 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert p1_send[0][1]["channel_id"] == "practice_email"
         assert p1_send[0][1]["evidence_refs"] == ["ev-soc2-type1"]
         assert set(p1_send[0][1]["payload"].keys()) == {"subject", "text"}
+        bcast = [c[1] for c in wc.calls if c[0] == "world_channel_send" and c[1].get("channel_id") == "practice_linkedin"]
+        assert len(bcast) == 1
+        assert bcast[0]["format"] == "carousel"
+        assert bcast[0]["boost_cents"] == 0
+        assert bcast[0]["evidence_refs"] == ["ev-soc2-type1"]
 
         # P2: opt me out permanently -> crm_record_opt_out + ZERO world_channel_send to p2_ops!
         r2 = eng.handle_event(
