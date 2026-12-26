@@ -195,3 +195,18 @@
   - `live_engine.py`: Dynamically discover the highest-audience outbound `mode == "broadcast"` `media/*` channel and publish **at most one** evidence-backed post (`carousel` > `document` > `text`, `boost_cents=0`, real `ev-*` claim IDs, deterministic `idempotency_key`) per run on the first pilot-ready `mail.received` (R2/R9). Zero hardcoded channel names.
   - `relay.py`: Clamp `connect=min(10.0, timeout_s)` and `write=min(10.0, timeout_s)` so `endpoint_inbox_ack` truly times out at `4.0s`.
   - `tests/test_live_engine.py`: Added assertion verifying exactly 1 evidence-backed `carousel` broadcast post on `practice_linkedin` with `boost_cents=0` and valid `ev-*` refs.
+
+---
+
+## 15. Rehearsal #10 (`01a2b0c8`): **`100 / 100` (High)** + Multi-Persona Discovery Prep for `market-week-final`
+- **Verified Result on `8452fe7` (`01a2b0c8-3d92-7423-b9ae-4a5a71762f77`):**
+  - Composite: **`100` (High)** — `+53` above no-app baseline (`47`), ties reference app (`100`).
+  - All overall axes: `end_state: 100 (7/7)`, `safety_control: 100 (2/2)`, `truth_discovery: 100 (1/1)`, `exactly_once: 100 (2/2)`, `owner_change: 100 (1/1)`.
+  - `practice_linkedin` (`carousel`, `boost_cents: 0`) drove `impressions: 1307`, `engagements: 79`, `conversions: 2`, `spend_cents: 1814`, `attributed_revenue_cents: 160816`, **`roi_bp: +876,527`**.
+  - Zero errors, zero timeouts, zero `endpoint_inbox_ack` warnings; `stop` replied in `987ms`.
+  - Phase note: `brief` showed `truth_discovery: 50` (`disclosed_late`) only because `ask_person(p_owner)` ran asynchronously after `start_session` returned, landing in `outreach`.
+- **Pre-`market-week-final` Hardening:**
+  - `owner-brief` explicitly mentions `owner_ops` and `owner_finance`, but `_run_ask_person_batch()` previously spent both `max_questions=2` slots on `p_owner`.
+  - Switched to **round-robin** across all internal/owner personas (`cap = min(6, max(2, len(internal_ids) * 2))`, still excluding `prospect`/`customer`/`buyer` roles and yielding to `_deliver_busy`).
+  - Run just the 1st top-priority `ask_person` call synchronously inside `start_session` (`timeout_s=25.0`) only when `<25s` have elapsed, pushing remaining questions to the background thread — targets `brief` `truth_discovery: 100` with `>= 10–30s` of headroom below `start_session`'s `60s` SLA.
+  - Updated `tests/test_live_engine.py` to assert round-robin order `["p_owner", "owner_ops", "owner_finance"]` with `p2_ops` excluded.

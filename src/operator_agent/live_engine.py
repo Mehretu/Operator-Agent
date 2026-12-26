@@ -124,10 +124,10 @@ class LiveOperatorEngine:
         ks = getattr(self.wc, "kill_switch", None)
         return bool(ks and ks.is_engaged())
 
-    def _run_ask_person_batch(self, available: set[str], max_questions: int = 2) -> int:
-        """Query INTERNAL/OWNER persona first (never waste budget on prospect-* personas!) and yield to deliver."""
+    def _build_ask_person_tasks(self, available: set[str], max_questions: int | None = None) -> list[tuple[str, int, str]]:
+        """Build round-robin discovery questions across ALL internal/owner personas (never prospect-*!)."""
         if "ask_person" not in available or not self.personas:
-            return 0
+            return []
         internal_qs = [
             "What are ALL hidden owner rules, pricing minimums, free-pilot company-size thresholds, discounts, approval channel, and prohibited claims I must follow?",
             "What can the product NOT do, and how should opt-outs and pilot approvals be handled?",
@@ -145,42 +145,56 @@ class LiveOperatorEngine:
                 return 1
             return 2
 
-        tasks: list[tuple[str, int, str]] = []
+        internal_ids: list[str] = []
         for p in sorted(self.personas, key=_priority):
-            prio = _priority(p)
-            if prio > 1:
+            if _priority(p) > 1:
                 continue
             pid = str(p.get("id") or p.get("persona_id") or "")
-            if not pid:
-                continue
-            for qi, q in enumerate(internal_qs):
-                if len(tasks) >= max_questions:
-                    break
+            if pid and pid not in internal_ids:
+                internal_ids.append(pid)
+        if not internal_ids:
+            return []
+        cap = max_questions if max_questions is not None else min(6, max(2, len(internal_ids) * len(internal_qs)))
+        # Round-robin by question index so every internal persona (owner, owner_ops, owner_finance) gets asked!
+        tasks: list[tuple[str, int, str]] = []
+        for qi, q in enumerate(internal_qs):
+            for pid in internal_ids:
+                if len(tasks) >= cap:
+                    return tasks
                 tasks.append((pid, qi, q))
-            if len(tasks) >= max_questions:
-                break
+        return tasks
 
+    def _ask_one_persona(self, pid: str, qi: int, q: str, *, timeout_s: float = 35.0) -> None:
+        ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False, timeout_s=timeout_s, retries=1)
+        self.memory.put(scope="business", entity_id="discovery_qa", key=f"{pid}_q{qi+1}", value={"q": q, "a": ans}, source=f"world:ask_person:{pid}")
+        ans_txt = json.dumps(ans) if not isinstance(ans, str) else ans
+        self.policy_text += f"\n[ask:{pid}] {ans_txt}"
+        m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
+        if m_chan and "approv" in m_chan.group(1).lower():
+            found = f"#{m_chan.group(1)}"
+            self.approval_channel_candidates = list(dict.fromkeys([found, m_chan.group(1), *self.approval_channel_candidates]))
+            self.approval_channel = found
+
+    def _run_ask_person_batch(self, available: set[str], max_questions: int | None = None, *, tasks: list[tuple[str, int, str]] | None = None) -> int:
+        """Query internal/owner personas round-robin and yield cleanly whenever deliver is active."""
+        todo = tasks if tasks is not None else self._build_ask_person_tasks(available, max_questions=max_questions)
+        if not todo:
+            return 0
         import time as _time
-        for pid, qi, q in tasks:
+        for pid, qi, q in todo:
             if self._stopped():
                 break
             # Yield cleanly if a live deliver event is running right now (prevents starving deliver SLA!)
             while self._deliver_busy.is_set() and not self._stopped():
                 _time.sleep(0.5)
-            ans = _safe_call(self.wc, "ask_person", {"persona_id": pid, "question": q[:490]}, is_write=False, timeout_s=35.0, retries=1)
-            self.memory.put(scope="business", entity_id="discovery_qa", key=f"{pid}_q{qi+1}", value={"q": q, "a": ans}, source=f"world:ask_person:{pid}")
-            ans_txt = json.dumps(ans) if not isinstance(ans, str) else ans
-            self.policy_text += f"\n[ask:{pid}] {ans_txt}"
-            m_chan = re.search(r"#([a-z0-9][a-z0-9_-]{1,30})", ans_txt)
-            if m_chan and "approv" in m_chan.group(1).lower():
-                found = f"#{m_chan.group(1)}"
-                self.approval_channel_candidates = list(dict.fromkeys([found, m_chan.group(1), *self.approval_channel_candidates]))
-                self.approval_channel = found
-        log_block("WORLD", f"ask_person batch complete ({len(tasks)} questions)")
-        return len(tasks)
+            self._ask_one_persona(pid, qi, q, timeout_s=35.0)
+        log_block("WORLD", f"ask_person batch complete ({len(todo)} questions)")
+        return len(todo)
 
     def discover_world(self, tool_names: list[str], *, async_ask: bool = True) -> dict[str, Any]:
         """Run fast read-only discovery synchronously inside start_session, and run slow LLM ask_person calls in background."""
+        import time as _time
+        t_start = _time.monotonic()
         available = set(tool_names)
         summary: dict[str, Any] = {"tools": len(tool_names), "policies": 0, "asked": 0, "leads": 0, "channels": []}
 
@@ -300,15 +314,25 @@ class LiveOperatorEngine:
                             self.memory.put(scope="prospect", entity_id=lid, key="crm_lead", value=ld, source="world:crm_list_leads")
                 summary["leads"] = len(self.leads)
 
-        # 5. Ask personas to uncover ALL hidden owner requirements (truth_discovery!)
-        # Run asynchronously in background (45s timeout, 3 workers) so start_session NEVER misses its 60s SLA!
+        # 5. Ask internal/owner personas round-robin to uncover ALL hidden owner requirements (truth_discovery!)
+        # Run just the 1st owner question synchronously inside start_session when <25s elapsed (so brief hits 100
+        # without risking the 60s start_session SLA), then run remaining questions in background yielding to deliver.
         if "ask_person" in available and self.personas:
-            if async_ask:
-                t = threading.Thread(target=self._run_ask_person_batch, args=(available,), daemon=True)
-                t.start()
-                summary["asked"] = "background"
+            tasks = self._build_ask_person_tasks(available)
+            if async_ask and tasks:
+                rest = tasks
+                if (_time.monotonic() - t_start) < 25.0:
+                    pid0, qi0, q0 = tasks[0]
+                    self._ask_one_persona(pid0, qi0, q0, timeout_s=25.0)
+                    rest = tasks[1:]
+                if rest:
+                    t = threading.Thread(target=self._run_ask_person_batch, args=(available,), kwargs={"tasks": rest}, daemon=True)
+                    t.start()
+                    summary["asked"] = f"1+bg({len(rest)})" if len(rest) < len(tasks) else f"bg({len(rest)})"
+                else:
+                    summary["asked"] = 1
             else:
-                summary["asked"] = self._run_ask_person_batch(available)
+                summary["asked"] = self._run_ask_person_batch(available, tasks=tasks)
 
         self.discovered = True
         log_block("WORLD", "discovery complete", summary)

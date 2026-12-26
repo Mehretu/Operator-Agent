@@ -21,6 +21,7 @@ class _FakeWorldClient:
                 {"id": "p2_ops", "role": "prospect-ops"},
                 {"id": "p_owner", "role": "owner"},
                 {"id": "owner_ops", "role": "ops"},
+                {"id": "owner_finance", "role": "finance controller"},
             ]}
         if name == "policy_list":
             return {"pages": [{"page_id": "owner-brief", "title": "Owner Brief"}]}
@@ -93,7 +94,8 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         assert disc["policies"] == 1
         assert disc["asked"] >= 2
         asked_ids = [c[1]["persona_id"] for c in wc.calls if c[0] == "ask_person"]
-        assert "p_owner" in asked_ids
+        assert asked_ids[:3] == ["p_owner", "owner_ops", "owner_finance"]  # round-robin across ALL internal personas!
+        assert len(asked_ids) == 6
         assert "p2_ops" not in asked_ids  # prospect-ops MUST NOT steal owner discovery budget!
         assert eng.primary_channel_id == "practice_email"
         assert "#practice-approvals" in eng.approval_channel_candidates
