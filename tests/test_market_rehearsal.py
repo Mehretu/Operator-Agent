@@ -95,7 +95,7 @@ def test_local_market_week_rehearsal(tmp_path: Path):
             ).json()["result"]["structuredContent"]
             assert out["event_id"] == eid
             assert out["status"] == want_status
-            assert len(out["summary"]) <= 2000
+            assert set(out.keys()) == {"event_id", "status"}
 
         # 4. Duplicate retry of P1 reply under a brand-new webhook-id -> exact cached answer
         dup = _signed_call(

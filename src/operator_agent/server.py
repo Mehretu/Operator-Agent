@@ -378,13 +378,8 @@ class OperatorFrontDoor:
                 log_block("DUP", f"run_id={run_id} event_id={event_id} -> returning cached response", cached)
                 resp = cached
             elif self.kill_switch.is_engaged():
-                resp = {
-                    "event_id": event_id,
-                    "status": "ignored",
-                    "ack": True,
-                    "summary": "Ignored: owner kill switch is engaged; zero world writes performed.",
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
-                }
+                log_block("EVENT", f"run_id={run_id}  event_id={event_id}  ignored (kill switch engaged)")
+                resp = {"event_id": event_id, "status": "ignored"}
                 self._set_cached(key, resp)
             else:
                 # Support both operator@1.0.0 deliver (kind/payload/virtual_now) and relay webhook (type/data/timestamp)
@@ -398,7 +393,7 @@ class OperatorFrontDoor:
                 try:
                     engine = self.live_engines.get(run_id)
                     if engine is not None:
-                        resp = engine.handle_event(
+                        raw_resp = engine.handle_event(
                             event_id=event_id,
                             kind=kind,
                             virtual_now=virtual_now,
@@ -406,7 +401,15 @@ class OperatorFrontDoor:
                             available_tools=self.world_tools_by_run.get(run_id, set()),
                         )
                     else:
-                        resp = self._handle_event(run_id, event_id, kind, virtual_now, payload)
+                        raw_resp = self._handle_event(run_id, event_id, kind, virtual_now, payload)
+                    if raw_resp.get("summary"):
+                        log_block("WORLD", f"event summary  event_id={event_id}  status={raw_resp.get('status')}", {"summary": raw_resp.get("summary")})
+                    status = str(raw_resp.get("status") or "handled")
+                    if status not in VALID_DELIVER_STATUSES:
+                        status = "handled"
+                    # Match operator@1.0.0 minimal wire shape (proven on Sim Hours v10 run 10, score 93):
+                    # extra keys (ack/summary/usage) caused endpoint.answered.output to be recorded as null.
+                    resp = {"event_id": str(raw_resp.get("event_id") or event_id), "status": status}
                     if cur:
                         self.conn.execute(
                             "UPDATE sessions SET state = 'idle', events_processed = events_processed + 1, memory_version = memory_version + 1 WHERE run_id = ?",

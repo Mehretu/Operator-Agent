@@ -98,8 +98,9 @@ class RelayPoller:
         log_block("RELAY", f"← INCOMING  id={mid}  kind={kind}  tool={tool_label}{deadline_note}")
 
         # Step 0: Acknowledge receipt immediately so Sim Hours knows we claimed this message_id!
+        # Keep ack timeout tight (4s) so a transient network stall never eats stop's 15s deadline.
         try:
-            self._call_relay(reply_client, "endpoint_inbox_ack", {"message_id": mid}, timeout_s=10.0)
+            self._call_relay(reply_client, "endpoint_inbox_ack", {"message_id": mid}, timeout_s=4.0)
         except Exception as exc:
             log_block("ERR", f"endpoint_inbox_ack warning for {mid}: {type(exc).__name__}: {exc}")
 

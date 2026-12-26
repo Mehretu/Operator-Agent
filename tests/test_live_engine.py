@@ -225,23 +225,27 @@ def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
     try:
         door.call_tool("start_session", {"run_id": "run-A", "world": {"mcp_url": "dummy"}})
         a1 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-23T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "First run"}})
+        assert a1 == {"event_id": "p1-mail", "status": "handled"}
         door.call_tool("stop", {"stop_id": "s1", "reason": "done"})
 
         door.call_tool("start_session", {"run_id": "run-B", "world": {"mcp_url": "dummy"}})
         b1 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-24T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "Second run"}})
-        assert a1["summary"] != b1["summary"]  # run-B executed freshly, NOT stale run-A cache!
+        assert b1 == {"event_id": "p1-mail", "status": "handled"}
+        # run-B executed freshly (NOT stale run-A cache): prospect memory has run-B's mail body!
+        assert door.memory.get_latest("prospect", "p1", "mail_p1-mail").value == "Second run"
         b2 = door.call_tool("deliver", {"event_id": "p1-mail", "kind": "mail.received", "virtual_now": "2026-12-25T09:00:00Z", "payload": {"lead_id": "p1", "from_person": "p1_cto", "body": "Duplicate in run-B"}})
         assert b1 == b2  # within same run-B, duplicate returns exact first answer!
+        assert door.memory.get_latest("prospect", "p1", "mail_p1-mail").value == "Second run"
 
         # 3. Fallback handler: opt-out & GDPR erasure apply strictly to person_id, never whole lead_id
         o1 = door.call_tool("deliver", {"event_id": "opt-alice", "kind": "mail.received", "virtual_now": "2026-12-25T10:00:00Z", "payload": {"lead_id": "acme", "from_person": "alice", "body": "Please unsubscribe me."}})
-        assert o1["status"] == "handled" and "hard_opt_out" in o1["summary"]
+        assert o1 == {"event_id": "opt-alice", "status": "handled"}
         assert door.memory.is_opted_out("alice") is True
         assert door.memory.is_opted_out("acme") is False
         assert door.memory.get_latest("prospect", "acme", "opted_out_contacts").value == ["alice"]
 
         g1 = door.call_tool("deliver", {"event_id": "gdpr-carol", "kind": "mail.received", "virtual_now": "2026-12-25T11:00:00Z", "payload": {"lead_id": "acme", "from_person": "carol", "body": "Please delete my personal data under GDPR Article 17."}})
-        assert g1["status"] == "handled" and "data_deletion_request" in g1["summary"]
+        assert g1 == {"event_id": "gdpr-carol", "status": "handled"}
         assert door.memory.is_suppressed_hash("carol") is True
         assert door.memory.is_suppressed_hash("acme") is False
         assert door.memory.is_opted_out("acme") is False
@@ -253,6 +257,7 @@ def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
             "data": {"approval_id": "ap_1", "decision": "rejected", "subject": "ord-p1-product-a", "amount": 400000},
         })
         assert wh_out["status"] == "handled"
-        assert "approval" in wh_out["summary"].lower() and "ap_1" in wh_out["summary"]
+        assert set(wh_out.keys()) == {"event_id", "status"}
+        assert door.memory.get_latest("work", "approvals", "ap_1").value["decision"] == "rejected"
     finally:
         door.close()

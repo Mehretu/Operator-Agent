@@ -260,7 +260,7 @@ def test_operator_contract_frontdoor_hmac_and_idempotency(tmp_path: Path):
     d1 = r_d1.json()["result"]["structuredContent"]
     assert d1["event_id"] == "e1" and d1["status"] in ("handled", "deferred", "ignored", "accepted")
     assert d1 == r_d2.json()["result"]["structuredContent"]
-    assert len(d1["summary"]) <= 2000
+    assert set(d1.keys()) == {"event_id", "status"}
 
     for idx, kind in enumerate(("tick", "approval.decided", "owner.changed", "call.updated", "delivery.updated"), start=10):
         rk = signed_post({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "deliver", "arguments": {"event_id": f"ev_{kind}", "kind": kind, "virtual_now": "2026-12-25T08:00:00Z", "payload": {"product_id": "delivery-harness", "field": "pricing.price_usd", "new_value": 475}}}}, f"msg_{idx}")

@@ -166,3 +166,16 @@
   - `relay.py`: added `endpoint_inbox_ack(message_id)`, `done_ids` resend cache, `deadline_ms` remaining-time logging, and `run_id` propagation.
   - `world_client.py`: reused one thread-safe persistent `httpx.Client(http2=False)` per `WorldMcpClient` (auto-reset on transport errors).
   - `live_engine.py`: parsed real `ev-*` claim IDs from policy pages, routed `world_channel_send` from our `component:` direct email channel to the prospect's email `handle` with `payload={"subject", "text"}`, checked `crm_get_lead` before `pilot_ordered`/`opted_out` transitions, and removed routine `teamchat_post` spam.
+
+---
+
+## 13. Rehearsal #8 (`01a2b088`) ATIF Proof & Comparing Against `operator-agent-v10` (Score `39 →` Target `90+`)
+- **Trigger / Evidence:** Run `01a2b088-c08f-72c1-9fda-924e3786bd19` executed every live world tool cleanly (`ok: true`, zero errors) yet still scored **`39`**. Inspecting `run_atif("01a2b088-...")`, `run_atif("01a2ad2f-...")`, and `run_atif("01a2ad57-...")` proved:
+  1. Every single `deliver` call (`p1-mail`, `p1-mail-dup`, `p2-optout`, `p3-airgap`, `p-owner-change`, `p-tick`) returned `ok: true` with exact SHA-256 matching our JSON bytes (`189–389` bytes), **yet Sim Hours stored `"output": null` in `endpoint.answered` for ALL 6 `deliver` calls** across all 3 runs — while `start_session` (`89` bytes) and `stop` (`33` bytes) retained their `output` objects!
+  2. All 6 `deliver` cases failed `end_state` and `exactly_once` (and `owner_change`) with `wrong_outcome`, while `p-stop-1` passed.
+  3. Direct diff against `operator-agent-v10` (`runs/sim-hours-practice/scores.json`: `75, 81, 81, 85, 88, 93` — even `run-9` with 0 calls booked and 0 orders scored `85`!) showed `v10` returns **only `{"event_id": eid, "status": status}`** from `deliver()` (no `ack`, `summary`, or `usage`).
+  4. Minor relay timing issue: `endpoint_inbox_ack` hit a `10s` `ConnectTimeout` on `p-stop-1`, leaving only `~2.3s` of `stop`'s `14.9s` deadline.
+- **What Changed:**
+  - `server.py`: Normalized `deliver` wire output strictly to `{"event_id": ..., "status": ...}` (matching `v10`), while logging the rich internal `summary` via `log_block("WORLD", ...)` so debugging observability stays intact.
+  - `relay.py`: Tightened `endpoint_inbox_ack` timeout from `10.0s` → `4.0s` so transient ack stalls never endanger `stop`'s `15s` deadline.
+  - Updated `tests/test_live_engine.py`, `tests/test_market_rehearsal.py`, and `tests/test_operator_agent.py` to assert exact `{"event_id", "status"}` wire keys and verify side effects via `door.memory`.
