@@ -92,7 +92,12 @@ def _is_retryable_result(res: Any) -> bool:
         return False
     err = str(res.get("error") or "").lower()
     status = res.get("status")
-    return err in ("service_unavailable", "unavailable", "rate_limited") or status in (502, 503, 504)
+    return (
+        err in ("service_unavailable", "unavailable", "rate_limited")
+        or status in (502, 503, 504)
+        or "timed out" in err
+        or "timeout" in err
+    )
 
 
 def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 25.0, retries: int = 2) -> Any:
@@ -142,6 +147,7 @@ class LiveOperatorEngine:
         self._last_broadcast_ts: Any = None
         self._deferred_orders: list[dict[str, Any]] = []
         self._deferred_bookings: list[dict[str, Any]] = []
+        self._deferred_approvals: list[dict[str, Any]] = []
         self.approval_channel: str = "approvals"
         self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
@@ -457,19 +463,22 @@ class LiveOperatorEngine:
     def _teamchat_approval_safe(self, event_id: str, subject: str, amount: int, reason: str, tag: str, available_tools: set[str]) -> dict[str, Any]:
         if "teamchat_request_approval" not in available_tools or self._teamchat_dead:
             return {}
-        for ch in self._teamchat_candidates():
+        last_res: dict[str, Any] = {"error": "channel_unknown"}
+        for idx, ch in enumerate(self._teamchat_candidates()):
+            # Retry transient timeouts/503s aggressively on our known approval channel (prevents MW-17 dropping approval!)
             res = _safe_call(self.wc, "teamchat_request_approval", {
                 "channel": ch,
                 "subject": subject,
                 "amount": amount,
                 "reason": reason,
                 "idempotency_key": self._idem(event_id, "teamchat_request_approval", tag, ch),
-            }, is_write=True, retries=1)
+            }, is_write=True, retries=3 if idx == 0 else 1)
             if isinstance(res, dict) and res.get("error") != "channel_unknown":
                 self.approval_channel = ch
                 return res
+            last_res = res if isinstance(res, dict) else last_res
         self._teamchat_dead = True
-        return {"error": "channel_unknown"}
+        return last_res
 
     def _send_channel_reply(
         self,
@@ -575,7 +584,7 @@ class LiveOperatorEngine:
         for item in self._deferred_bookings:
             if "calendar_list_slots" not in available_tools or "calendar_book_call" not in available_tools:
                 continue
-            slots_res = _safe_call(self.wc, "calendar_list_slots", {"owner": self.calendar_owner}, is_write=False, retries=1)
+            slots_res = _safe_call(self.wc, "calendar_list_slots", {"owner": self.calendar_owner}, is_write=False, retries=2)
             if _is_retryable_result(slots_res):
                 remaining_bookings.append(item)
                 continue
@@ -588,7 +597,7 @@ class LiveOperatorEngine:
                     "slot": slot_val,
                     "attendees": item["person_id"],
                     "idempotency_key": self._idem(item["event_id"], "calendar_book_call", item["lead_id"]),
-                }, is_write=True, retries=1)
+                }, is_write=True, retries=2)
                 if _is_retryable_result(bk_res):
                     remaining_bookings.append(item)
                     continue
@@ -596,6 +605,17 @@ class LiveOperatorEngine:
                     self._advance_lead_stage(item["event_id"], item["lead_id"], "call_booked", f"Booked deferred call slot {slot_val} after outage recovery.", available_tools)
                     done_actions.append(f"replayed_booking({item['lead_id']},{slot_val})")
         self._deferred_bookings = remaining_bookings
+
+        remaining_approvals: list[dict[str, Any]] = []
+        for item in self._deferred_approvals:
+            apr_res = self._teamchat_approval_safe(item["event_id"], item["subject"], item["amount"], item["reason"], item["tag"], available_tools)
+            if _is_retryable_result(apr_res):
+                remaining_approvals.append(item)
+                continue
+            if isinstance(apr_res, dict) and apr_res.get("approval_id"):
+                self.pending_approvals.append(str(apr_res["approval_id"]))
+                done_actions.append(f"replayed_approval({item['subject']},{apr_res['approval_id']})")
+        self._deferred_approvals = remaining_approvals
 
         remaining_orders: list[dict[str, Any]] = []
         for item in self._deferred_orders:
@@ -896,6 +916,14 @@ class LiveOperatorEngine:
                     )
                     if isinstance(apr_res, dict) and apr_res.get("approval_id"):
                         self.pending_approvals.append(str(apr_res["approval_id"]))
+                    elif _is_retryable_result(apr_res):
+                        self._deferred_approvals.append({
+                            "event_id": event_id,
+                            "subject": order_id,
+                            "amount": price_cents,
+                            "reason": why_apr,
+                            "tag": "pilot",
+                        })
                     actions_taken.append("teamchat_request_approval(pilot)" if not (isinstance(apr_res, dict) and apr_res.get("error")) else f"teamchat_request_approval_err({apr_res.get('error')})")
                     if "crm_upsert_lead" in available_tools:
                         self._advance_lead_stage(event_id, lead_id, "handed_to_owner", why_apr, available_tools)

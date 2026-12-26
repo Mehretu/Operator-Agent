@@ -45,7 +45,12 @@ class WorldMcpClient:
 
     def _get_client(self, timeout_s: float) -> httpx.Client:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.Client(http2=False, timeout=httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0))
+            # Close idle keep-alive sockets after 30s so 6-10 min gaps between events never hit stale ConnectTimeouts.
+            self._client = httpx.Client(
+                http2=False,
+                limits=httpx.Limits(keepalive_expiry=30.0),
+                timeout=httpx.Timeout(timeout_s, connect=10.0, read=timeout_s, write=10.0),
+            )
         return self._client
 
     def _reset_client(self) -> None:

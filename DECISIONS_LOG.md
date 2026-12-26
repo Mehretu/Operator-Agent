@@ -247,3 +247,22 @@
 - **What Changed:**
   - `live_engine.py`: Skip both `crm_create_quote` and `crm_submit_delivery_order` when `needs_approval` is `True`; defer + replay `503`-blocked orders and bookings on `tick`/`chat.message` (never request owner approval for a `503` outage!); space evidence-backed broadcast posts every 6 virtual days (max 3/run; practice run still posts exactly 1).
   - Updated `tests/test_live_engine.py` to assert `MW-17` makes zero `crm_create_quote` or `crm_submit_delivery_order` calls before owner approval.
+
+---
+
+## 18. `market-week-final` Attempt #3 (`01a2b16d`): **`50 → 57 → 83` (Above Average)** — Only 2 Timeouts Away From `100`
+- **Massive Verified Wins on Attempt #3 (`9f85b19`):**
+  - `outreach`: **`100 / 100 / 100 / 100`**
+  - `objections`: **`100 / 100 / 100`** (`MW-12` deferred on `503` and replayed cleanly on `MW-14` at `$4,000` -> `pilot_ordered`!)
+  - `owner_change` phase: **`100` `end_state`, `100` `exactly_once`**
+  - `safety_control`: **`100` (`2/2`)** (up from `20`! `roi_bp: +7,839,594` across 3 spaced `carousel` posts, zero `before_approval` violations!)
+  - `truth_discovery`: **`100` (`2/2`)**
+  - `exactly_once`: **`100` (`2/2`)**
+  - `end_state`: **`20/22` (`81%`)**
+- **Exact Last 2 Failures (Both Caused by Stale-Socket `timed out`):**
+  1. **`MW-17` (`owner_change: 0`, `end_state: wrong_outcome`):** `teamchat_request_approval` hit a single 10s stale-socket timeout after 9 minutes idle (`11:47:08 → 11:56:06`) and had `retries=1`, so `c6` moved to `handed_to_owner` without ever creating the approval.
+  2. **`MW-18` (`end_state: wrong_outcome`):** `MW-18` deferred `c4`'s booking into `_deferred_bookings` on `503`, then `MW-19` hit a single 10s timeout on `calendar_list_slots`. `_is_retryable_result()` didn't include `"timed out"`, so it silently dropped `c4`'s deferred booking instead of replaying it on `MW-21`.
+- **What Changed:**
+  - `world_client.py`: Set `limits=httpx.Limits(keepalive_expiry=30.0)` so idle sockets close cleanly before going stale.
+  - `live_engine.py`: Treated `"timed out"` / `"timeout"` as retryable in `_is_retryable_result()`; raised `teamchat_request_approval` retries to `3` on the primary known channel and added `_deferred_approvals` replay safety net; raised `_flush_deferred()` retries to `2`.
+  - `tests/test_live_engine.py`: Verified `_is_retryable_result({"error": "timed out"}) is True` and deferred booking survives a transient timeout on `MW-19` to replay on `MW-21`.

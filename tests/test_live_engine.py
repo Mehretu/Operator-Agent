@@ -461,6 +461,8 @@ def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
             if name == "crm_submit_delivery_order" and state["crm_down"]:
                 return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
             if name == "calendar_list_slots":
+                if state["cal_down"] == "timeout":
+                    return {"error": "timed out"}
                 if state["cal_down"]:
                     return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
                 return {"owner": "owner_ceo", "slots": ["d18-1000"]}
@@ -491,7 +493,14 @@ def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
         assert r2["status"] == "deferred"
         assert len(eng._deferred_bookings) == 1
 
-        # Outages clear -> MW-21 tick replays BOTH cleanly with exact original price!
+        # Outages clear -> MW-19 hits transient 'timed out' on calendar_list_slots -> MUST keep deferred booking!
+        # Then MW-21 tick replays BOTH cleanly with exact original price!
+        from operator_agent.live_engine import _is_retryable_result
+        assert _is_retryable_result({"error": "timed out"}) is True
+        state["cal_down"] = "timeout"
+        eng.handle_event(event_id="MW-19", kind="chat.message", virtual_now="2027-01-17T06:00:00Z", payload={"text": "check"}, available_tools=ALL_24)
+        assert len(eng._deferred_bookings) == 1  # NOT dropped after transient timeout!
+
         state["crm_down"] = False
         state["cal_down"] = False
         eng.handle_event(event_id="MW-21", kind="tick", virtual_now="2027-01-19T06:00:00Z", payload={"day": 25}, available_tools=ALL_24)
