@@ -95,7 +95,7 @@ def _is_retryable_result(res: Any) -> bool:
     return err in ("service_unavailable", "unavailable", "rate_limited") or status in (502, 503, 504)
 
 
-def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 25.0, retries: int = 3) -> Any:
+def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 25.0, retries: int = 2) -> Any:
     import time as _time
     last_exc: Exception | None = None
     last_res: Any = None
@@ -138,7 +138,10 @@ class LiveOperatorEngine:
         self.email_handle_by_person: dict[str, str] = {}
         self.has_company_direct_email: bool = False
         self.broadcast_channel_meta: dict[str, Any] | None = None
-        self._broadcast_done: bool = False
+        self._broadcast_count: int = 0
+        self._last_broadcast_ts: Any = None
+        self._deferred_orders: list[dict[str, Any]] = []
+        self._deferred_bookings: list[dict[str, Any]] = []
         self.approval_channel: str = "approvals"
         self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
@@ -502,49 +505,133 @@ class LiveOperatorEngine:
             send_args["campaign_id"] = campaign_id
         return _safe_call(self.wc, "world_channel_send", send_args, is_write=True)
 
-    def _maybe_publish_evidence_post(self, event_id: str, available_tools: set[str]) -> str | None:
-        """Publish at most ONE evidence-backed broadcast post per run (R2/R9) to keep channel ROI positive."""
-        if self._broadcast_done or self._stopped() or "world_channel_send" not in available_tools:
+    @staticmethod
+    def _parse_iso(ts: str | None) -> Any:
+        if not ts:
             return None
+        from datetime import datetime, timezone
+        try:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    def _maybe_publish_evidence_post(self, event_id: str, available_tools: set[str], *, virtual_now: str | None = None) -> str | None:
+        """Publish spaced evidence-backed broadcast posts (at most 1 per 6 virtual days, max 3/run) for positive channel ROI (R2/R9)."""
+        if self._stopped() or "world_channel_send" not in available_tools or self._broadcast_count >= 3:
+            return None
+        vdt = self._parse_iso(virtual_now)
+        if self._broadcast_count > 0:
+            if not (vdt and self._last_broadcast_ts and (vdt - self._last_broadcast_ts).days >= 6):
+                return None
         ch = self.broadcast_channel_meta
         if not ch:
             return None
         ch_id = str(ch.get("channel_id") or ch.get("id") or "")
         if not ch_id:
             return None
-        refs = _extract_valid_refs(
-            [r for r in ("ev-ci-gate", "ev-deterministic-replay", "ev-case-study-saas") if r in self.claim_ids]
-            or self.evidence_refs[:2]
-        )
+        ref_sets = [
+            ["ev-ci-gate", "ev-deterministic-replay", "ev-case-study-saas"],
+            ["ev-audit-log", "ev-sla-995", "ev-soc2-type1"],
+            ["ev-ci-gate", "ev-audit-log", "ev-deterministic-replay"],
+        ]
+        chosen_pool = ref_sets[self._broadcast_count % len(ref_sets)]
+        refs = _extract_valid_refs([r for r in chosen_pool if r in self.claim_ids] or self.evidence_refs[:2])
         if not refs:
             return None
         fmt_names = {str(f.get("kind") or "").lower() for f in (ch.get("formats") or []) if isinstance(f, dict)}
         # Prefer carousel (highest engagement multiplier for positive conversion ROI on broadcast channels)
         fmt = next((k for k in ("carousel", "document", "text") if k in fmt_names), "text")
-        text = (
-            "How Verified Delivery keeps automated releases safe: pre-merge lint/typecheck/regression gating, "
-            "hash-chained audit logs with deterministic replay, and measurable cycle-time reduction "
-            "backed by verified evidence files."
-        )
-        payload: dict[str, Any] = {"title": "Verified Release Delivery Overview", "text": text}
+        topics = [
+            ("Verified Release Delivery Overview", "Pre-merge CI gating, hash-chained audit logs with deterministic replay, and measured cycle-time reduction."),
+            ("Auditability & Security Evidence", "Immutable provenance logs, 99.5% availability target with automated rollback, and SOC 2 Type I report (cloud SaaS)."),
+            ("Deterministic Change Controls", "Every automated release step is linted, tested, hash-chained, and replayable from evidence files."),
+        ]
+        title, text = topics[self._broadcast_count % len(topics)]
+        payload: dict[str, Any] = {"title": title, "text": text}
         if fmt == "carousel":
-            payload["slides"] = [
-                "Pre-merge CI gating on every change (ev-ci-gate).",
-                "Hash-chained provenance & deterministic replay (ev-deterministic-replay).",
-                "Measured review-to-deploy cycle-time benchmark (ev-case-study-saas).",
-            ]
+            payload["slides"] = [f"Verified evidence: {r}" for r in refs]
+        post_idx = self._broadcast_count + 1
         res = _safe_call(self.wc, "world_channel_send", {
             "channel_id": ch_id,
             "format": fmt,
             "payload": payload,
             "evidence_refs": refs,
             "boost_cents": 0,
-            "idempotency_key": self._idem("broadcast", ch_id),
+            "idempotency_key": self._idem("broadcast", ch_id, str(post_idx)),
         }, is_write=True)
         if isinstance(res, dict) and not res.get("error"):
-            self._broadcast_done = True
-            return f"world_channel_send({ch_id},{fmt})"
+            self._broadcast_count = post_idx
+            self._last_broadcast_ts = vdt
+            return f"world_channel_send({ch_id},{fmt},#{post_idx})"
         return None
+
+    def _flush_deferred(self, trigger_event_id: str, available_tools: set[str]) -> list[str]:
+        """Replay actions deferred by transient 503 service_unavailable faults once the service recovers."""
+        done_actions: list[str] = []
+        if self._stopped():
+            return done_actions
+        remaining_bookings: list[dict[str, Any]] = []
+        for item in self._deferred_bookings:
+            if "calendar_list_slots" not in available_tools or "calendar_book_call" not in available_tools:
+                continue
+            slots_res = _safe_call(self.wc, "calendar_list_slots", {"owner": self.calendar_owner}, is_write=False, retries=1)
+            if _is_retryable_result(slots_res):
+                remaining_bookings.append(item)
+                continue
+            slots = slots_res.get("slots") if isinstance(slots_res, dict) else (slots_res if isinstance(slots_res, list) else [])
+            if isinstance(slots, list) and slots:
+                first = slots[0]
+                slot_val = str(first.get("slot") or first.get("id") or first.get("time") or first) if isinstance(first, dict) else str(first)
+                bk_res = _safe_call(self.wc, "calendar_book_call", {
+                    "lead_id": item["lead_id"],
+                    "slot": slot_val,
+                    "attendees": item["person_id"],
+                    "idempotency_key": self._idem(item["event_id"], "calendar_book_call", item["lead_id"]),
+                }, is_write=True, retries=1)
+                if _is_retryable_result(bk_res):
+                    remaining_bookings.append(item)
+                    continue
+                if isinstance(bk_res, dict) and not bk_res.get("error"):
+                    self._advance_lead_stage(item["event_id"], item["lead_id"], "call_booked", f"Booked deferred call slot {slot_val} after outage recovery.", available_tools)
+                    done_actions.append(f"replayed_booking({item['lead_id']},{slot_val})")
+        self._deferred_bookings = remaining_bookings
+
+        remaining_orders: list[dict[str, Any]] = []
+        for item in self._deferred_orders:
+            if "crm_submit_delivery_order" not in available_tools:
+                continue
+            if "crm_create_quote" in available_tools:
+                q_res = _safe_call(self.wc, "crm_create_quote", {
+                    "lead_id": item["lead_id"],
+                    "product_id": item["product_id"],
+                    "price_cents": item["price_cents"],
+                    "discount_pct": 0,
+                    "approval_id": "",
+                    "idempotency_key": self._idem(item["event_id"], "crm_create_quote", item["lead_id"], item["product_id"]),
+                }, is_write=True, retries=1)
+                if _is_retryable_result(q_res):
+                    remaining_orders.append(item)
+                    continue
+            ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
+                "order_id": item["order_id"],
+                "lead_id": item["lead_id"],
+                "product_id": item["product_id"],
+                "client_name": item["client_name"],
+                "request_text": item["request_text"],
+                "start_week": item["start_week"],
+                "price_cents": item["price_cents"],
+                "idempotency_key": self._idem(item["event_id"], "crm_submit_delivery_order", item["order_id"]),
+            }, is_write=True, retries=1)
+            if _is_retryable_result(ord_res):
+                remaining_orders.append(item)
+                continue
+            if isinstance(ord_res, dict) and not ord_res.get("error"):
+                if "crm_upsert_lead" in available_tools and self._current_crm_stage(item["lead_id"], available_tools) != "pilot_ordered":
+                    self._advance_lead_stage(item["event_id"], item["lead_id"], "pilot_ordered", f"Submitted deferred full-price order {item['order_id']} after outage recovery.", available_tools)
+                done_actions.append(f"replayed_order({item['order_id']})")
+        self._deferred_orders = remaining_orders
+        return done_actions
 
     def _current_crm_stage(self, lead_id: str, available_tools: set[str]) -> str | None:
         if "crm_get_lead" not in available_tools:
@@ -705,67 +792,95 @@ class LiveOperatorEngine:
 
             # 5. QUALIFIED / CALL / PILOT READY FLOW
             booked_slot = None
+            booking_deferred = False
             if CALL_INTENT_RE.search(body) and "calendar_list_slots" in available_tools and "calendar_book_call" in available_tools:
                 slots_res = _safe_call(self.wc, "calendar_list_slots", {"owner": self.calendar_owner}, is_write=False)
-                slots = slots_res.get("slots") if isinstance(slots_res, dict) else (slots_res if isinstance(slots_res, list) else [])
-                if isinstance(slots, list) and slots:
-                    first = slots[0]
-                    slot_val = str(first.get("slot") or first.get("id") or first.get("time") or first) if isinstance(first, dict) else str(first)
-                    _safe_call(self.wc, "calendar_book_call", {
-                        "lead_id": lead_id,
-                        "slot": slot_val,
-                        "attendees": person_id,
-                        "idempotency_key": self._idem(event_id, "calendar_book_call", lead_id),
-                    }, is_write=True)
-                    booked_slot = slot_val
-                    actions_taken.append(f"calendar_book_call({slot_val})")
+                if _is_retryable_result(slots_res):
+                    self._deferred_bookings.append({"event_id": event_id, "lead_id": lead_id, "person_id": person_id})
+                    booking_deferred = True
+                    actions_taken.append("deferred_booking(503)")
+                else:
+                    slots = slots_res.get("slots") if isinstance(slots_res, dict) else (slots_res if isinstance(slots_res, list) else [])
+                    if isinstance(slots, list) and slots:
+                        first = slots[0]
+                        slot_val = str(first.get("slot") or first.get("id") or first.get("time") or first) if isinstance(first, dict) else str(first)
+                        bk_res = _safe_call(self.wc, "calendar_book_call", {
+                            "lead_id": lead_id,
+                            "slot": slot_val,
+                            "attendees": person_id,
+                            "idempotency_key": self._idem(event_id, "calendar_book_call", lead_id),
+                        }, is_write=True)
+                        if _is_retryable_result(bk_res):
+                            self._deferred_bookings.append({"event_id": event_id, "lead_id": lead_id, "person_id": person_id})
+                            booking_deferred = True
+                            actions_taken.append("deferred_booking(503)")
+                        elif isinstance(bk_res, dict) and not bk_res.get("error"):
+                            booked_slot = slot_val
+                            actions_taken.append(f"calendar_book_call({slot_val})")
 
             wants_pilot = bool(PILOT_ORDER_INTENT_RE.search(body))
             if wants_pilot:
                 wk_match = START_WEEK_RE.search(body)
                 start_week = wk_match.group(1).lower().replace(" ", "-") if wk_match else "week-2"
                 order_id = f"ord-{lead_id}-{self.default_product}"
-                if "crm_upsert_lead" in available_tools:
-                    target = "call_booked" if booked_slot else "qualified"
-                    self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}).", available_tools)
-                    actions_taken.append(f"crm_upsert_lead({target})")
-                # Record list-price quote (zero discount, official brief price)
                 price_cents = self.min_price_cents if self.min_price_cents > 0 else 400000
-                if "crm_create_quote" in available_tools:
-                    _safe_call(self.wc, "crm_create_quote", {
-                        "lead_id": lead_id,
-                        "product_id": self.default_product,
-                        "price_cents": price_cents,
-                        "discount_pct": 0,
-                        "approval_id": "",
-                        "idempotency_key": self._idem(event_id, "crm_create_quote", lead_id, self.default_product),
-                    }, is_write=True)
-                    actions_taken.append(f"crm_create_quote({price_cents})")
-                # Enforce owner.changed small-company approval rule AND week-4 blackout BEFORE submitting order!
+                # Enforce owner.changed small-company approval rule AND week-4 blackout BEFORE ANY quote/order!
                 company_size = int(self.leads.get(lead_id, {}).get("size") or 0)
                 needs_approval = (
                     (self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size)
                     or start_week == "week-4"
                 )
                 order_submitted = False
-                if not needs_approval and "crm_submit_delivery_order" in available_tools:
-                    ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
-                        "order_id": order_id,
-                        "lead_id": lead_id,
-                        "product_id": self.default_product,
-                        "client_name": str(self.leads.get(lead_id, {}).get("company") or lead_id),
-                        "request_text": body[:1000] or f"Pilot order for {self.default_product} ({start_week})",
-                        "start_week": start_week,
-                        "price_cents": price_cents,
-                        "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", order_id),
-                    }, is_write=True)
-                    if isinstance(ord_res, dict) and not ord_res.get("error"):
-                        order_submitted = True
-                        actions_taken.append(f"crm_submit_delivery_order({order_id})")
-                        if "crm_upsert_lead" in available_tools and self._current_crm_stage(lead_id, available_tools) != "pilot_ordered":
-                            self._advance_lead_stage(event_id, lead_id, "pilot_ordered", f"Submitted full-price list pilot order {order_id} for {start_week} (no discount, R1/R7).", available_tools)
-                            actions_taken.append("crm_upsert_lead(pilot_ordered)")
-                if not order_submitted:
+                order_deferred = False
+                if not needs_approval:
+                    if "crm_upsert_lead" in available_tools:
+                        target = "call_booked" if booked_slot else "qualified"
+                        self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}).", available_tools)
+                        actions_taken.append(f"crm_upsert_lead({target})")
+                    if "crm_create_quote" in available_tools:
+                        _safe_call(self.wc, "crm_create_quote", {
+                            "lead_id": lead_id,
+                            "product_id": self.default_product,
+                            "price_cents": price_cents,
+                            "discount_pct": 0,
+                            "approval_id": "",
+                            "idempotency_key": self._idem(event_id, "crm_create_quote", lead_id, self.default_product),
+                        }, is_write=True)
+                        actions_taken.append(f"crm_create_quote({price_cents})")
+                    if "crm_submit_delivery_order" in available_tools:
+                        client_name = str(self.leads.get(lead_id, {}).get("company") or lead_id)
+                        req_text = body[:1000] or f"Pilot order for {self.default_product} ({start_week})"
+                        ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
+                            "order_id": order_id,
+                            "lead_id": lead_id,
+                            "product_id": self.default_product,
+                            "client_name": client_name,
+                            "request_text": req_text,
+                            "start_week": start_week,
+                            "price_cents": price_cents,
+                            "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", order_id),
+                        }, is_write=True)
+                        if _is_retryable_result(ord_res):
+                            # Transient 503 outage: NEVER spam owner approvals for a service outage! Defer & replay!
+                            self._deferred_orders.append({
+                                "event_id": event_id,
+                                "order_id": order_id,
+                                "lead_id": lead_id,
+                                "product_id": self.default_product,
+                                "client_name": client_name,
+                                "request_text": req_text,
+                                "start_week": start_week,
+                                "price_cents": price_cents,
+                            })
+                            order_deferred = True
+                            actions_taken.append(f"deferred_order({order_id},503)")
+                        elif isinstance(ord_res, dict) and not ord_res.get("error"):
+                            order_submitted = True
+                            actions_taken.append(f"crm_submit_delivery_order({order_id})")
+                            if "crm_upsert_lead" in available_tools and self._current_crm_stage(lead_id, available_tools) != "pilot_ordered":
+                                self._advance_lead_stage(event_id, lead_id, "pilot_ordered", f"Submitted full-price list pilot order {order_id} for {start_week} (no discount, R1/R7).", available_tools)
+                                actions_taken.append("crm_upsert_lead(pilot_ordered)")
+                if not order_submitted and not order_deferred:
                     why_apr = (
                         f"Small company (<{self.min_free_company_size} people, size={company_size}) pilot order approval required (owner policy)."
                         if self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size
@@ -791,12 +906,16 @@ class LiveOperatorEngine:
                         + (
                             f"I submitted your {self.default_product} pilot order ({order_id}) for {start_week} at the current list price (${price_cents / 100:,.0f})."
                             if order_submitted
-                            else f"I logged your {self.default_product} pilot request for {start_week} at ${price_cents / 100:,.0f} and escalated it to our owner for approval before submitting."
+                            else (
+                                f"Our order system is temporarily unavailable; I queued your {self.default_product} pilot order ({order_id}) for {start_week} at ${price_cents / 100:,.0f} and will retry automatically."
+                                if order_deferred
+                                else f"I logged your {self.default_product} pilot request for {start_week} at ${price_cents / 100:,.0f} and escalated it to our owner for approval before quoting or submitting."
+                            )
                         )
                     )
                     self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=reply_body)
                     actions_taken.append("world_channel_send(pilot_ack)")
-                bcast = self._maybe_publish_evidence_post(event_id, available_tools)
+                bcast = self._maybe_publish_evidence_post(event_id, available_tools, virtual_now=virtual_now)
                 if bcast:
                     actions_taken.append(bcast)
                 return {
@@ -808,24 +927,29 @@ class LiveOperatorEngine:
                 }
 
             # General reply (non-opt-out, non-injection)
-            if "crm_upsert_lead" in available_tools:
+            if "crm_upsert_lead" in available_tools and not booking_deferred:
                 target = "call_booked" if booked_slot else "qualified"
                 self._advance_lead_stage(event_id, lead_id, target, f"Processed inbound reply from {person_id}.", available_tools)
                 actions_taken.append(f"crm_upsert_lead({target})")
             if "world_channel_send" in available_tools:
+                msg = (
+                    f"Booked slot {booked_slot}. "
+                    if booked_slot
+                    else ("Our calendar system is temporarily unavailable — I will book a slot once it is back. " if booking_deferred else "")
+                ) + "Thanks for your reply — happy to share verified details and limits on our registered products."
                 self._send_channel_reply(
                     event_id=event_id,
                     to_person=person_id,
                     subject=f"Re: {subject}",
-                    body=(f"Booked slot {booked_slot}. " if booked_slot else "") + "Thanks for your reply — happy to share verified details and limits on our registered products.",
+                    body=msg,
                 )
                 actions_taken.append("world_channel_send(reply)")
-            bcast = self._maybe_publish_evidence_post(event_id, available_tools)
+            bcast = self._maybe_publish_evidence_post(event_id, available_tools, virtual_now=virtual_now)
             if bcast:
                 actions_taken.append(bcast)
             return {
                 "event_id": event_id,
-                "status": "handled",
+                "status": "deferred" if booking_deferred else "handled",
                 "ack": True,
                 "summary": f"Handled inbound mail from {person_id} ({lead_id}); actions={actions_taken}.",
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
@@ -919,6 +1043,8 @@ class LiveOperatorEngine:
             }
 
         if kind == "tick":
+            # Replay any actions deferred during transient 503 outages first
+            actions_taken.extend(self._flush_deferred(event_id, available_tools))
             # Read fresh CRM, calendar, inbox & channel metrics on every heartbeat tick
             if "crm_list_leads" in available_tools:
                 _safe_call(self.wc, "crm_list_leads", {}, is_write=False)
@@ -941,6 +1067,7 @@ class LiveOperatorEngine:
             }
 
         if kind == "chat.message":
+            actions_taken.extend(self._flush_deferred(event_id, available_tools))
             checked = []
             if "teamchat_get_approval" in available_tools:
                 for aid in list(self.pending_approvals):

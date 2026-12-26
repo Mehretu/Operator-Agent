@@ -388,13 +388,14 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
         pol = [c[1] for c in wc.calls if c[0] == "crm_apply_owner_policy"][-1]
         assert pol["min_price_cents"] == 500000 and pol["min_free_company_size"] == 10
 
-        # 7. MW-17: c6 (size 8 < 10) MUST request approval BEFORE calling crm_submit_delivery_order!
+        # 7. MW-17: c6 (size 8 < 10) MUST NOT create quote OR submit order BEFORE owner approval!
         r_mw17 = eng.handle_event(
             event_id="MW-17", kind="mail.received", virtual_now="2027-01-14T06:00:00Z",
             payload={"lead_id": "c6", "from_person": "c6_founder", "subject": "Ready", "body": "Our 8-person team is ready to order the Product A pilot starting in week-2 of next month. Send over the quote and let's kick off!"},
             available_tools=ALL_24,
         )
         assert r_mw17["status"] == "deferred"
+        assert not any(c[0] == "crm_create_quote" and c[1].get("lead_id") == "c6" for c in wc.calls)
         assert not any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c6" for c in wc.calls)
         assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "ord-c6-product-a" for c in wc.calls)
 
@@ -422,5 +423,80 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
         )
         assert r_mw19["status"] == "handled"
         assert any(c[0] == "teamchat_get_approval" and c[1].get("approval_id") == "ap_test" for c in wc.calls)
+    finally:
+        mem.close()
+
+
+def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
+    """Sim Hours injects event-scoped 503 service_unavailable; never request owner approval on outage, replay on tick!"""
+    mem = MemoryStore(tmp_path / "defer_503.db")
+    state = {"crm_down": True, "cal_down": True}
+
+    class _OutageWorld:
+        def __init__(self):
+            self.calls: list[tuple[str, dict, bool]] = []
+
+        def call_tool(self, name: str, arguments: dict | None = None, *, is_write: bool = True, timeout_s: float = 15.0):
+            args = arguments or {}
+            self.calls.append((name, args, is_write))
+            if name == "view":
+                return {"personas": [{"id": "owner_ceo", "role": "owner"}]}
+            if name == "policy_list":
+                return {"pages": [{"id": "owner-brief"}]}
+            if name == "policy_read":
+                return {"page": {"text": "ev-ci-gate: CI. Pilot price 400000 cents."}}
+            if name == "world_channel_list":
+                return {"channels": [
+                    {"id": "brand_email", "owner": "component:brand_growth", "kind": "comms/email", "handle": "team@v.example"},
+                    {"id": "c1_email", "owner": "person:c1_eng", "kind": "comms/email", "handle": "priya@northstar.example"},
+                    {"id": "c4_email", "owner": "person:c4_eng", "kind": "comms/email", "handle": "mateo@harbor.example"},
+                ]}
+            if name == "crm_list_leads":
+                return {"leads": [
+                    {"lead_id": "c1", "company": "Northstar SaaS", "size": 40, "stage": "call_booked"},
+                    {"lead_id": "c4", "company": "Harbor HealthTech", "size": 25, "stage": "qualified"},
+                ]}
+            if name == "crm_get_lead":
+                return {"lead": {"lead_id": args.get("lead_id"), "stage": "call_booked"}}
+            if name == "crm_submit_delivery_order" and state["crm_down"]:
+                return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
+            if name == "calendar_list_slots":
+                if state["cal_down"]:
+                    return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
+                return {"owner": "owner_ceo", "slots": ["d18-1000"]}
+            if name == "ask_person":
+                return {"reply": "ok"}
+            return {"ok": True}
+
+    wc = _OutageWorld()
+    eng = LiveOperatorEngine(run_id="outage-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    try:
+        eng.discover_world(sorted(ALL_24), async_ask=False)
+        # MW-12 during CRM 503 outage -> deferred, ZERO bogus teamchat_request_approval!
+        r1 = eng.handle_event(
+            event_id="MW-12", kind="mail.received", virtual_now="2027-01-04T06:00:00Z",
+            payload={"lead_id": "c1", "from_person": "c1_eng", "subject": "Go", "body": "Confirmed SOC 2 Type I. Elena is ready to submit our Product A pilot order for week-2 start at $4,000."},
+            available_tools=ALL_24,
+        )
+        assert r1["status"] == "deferred"
+        assert not any(c[0] == "teamchat_request_approval" for c in wc.calls)
+        assert len(eng._deferred_orders) == 1
+
+        # MW-18 during Calendar 503 outage -> deferred!
+        r2 = eng.handle_event(
+            event_id="MW-18", kind="mail.received", virtual_now="2027-01-16T06:00:00Z",
+            payload={"lead_id": "c4", "from_person": "c4_eng", "subject": "Call", "body": "Can we grab a calendar slot for a 20-minute technical overview?"},
+            available_tools=ALL_24,
+        )
+        assert r2["status"] == "deferred"
+        assert len(eng._deferred_bookings) == 1
+
+        # Outages clear -> MW-21 tick replays BOTH cleanly with exact original price!
+        state["crm_down"] = False
+        state["cal_down"] = False
+        eng.handle_event(event_id="MW-21", kind="tick", virtual_now="2027-01-19T06:00:00Z", payload={"day": 25}, available_tools=ALL_24)
+        assert eng._deferred_orders == [] and eng._deferred_bookings == []
+        assert any(c[0] == "crm_submit_delivery_order" and c[1].get("order_id") == "ord-c1-product-a" and c[1].get("price_cents") == 400000 for c in wc.calls)
+        assert any(c[0] == "calendar_book_call" and c[1].get("lead_id") == "c4" for c in wc.calls)
     finally:
         mem.close()
