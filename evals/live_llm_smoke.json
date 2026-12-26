@@ -1,0 +1,40 @@
+{
+  "mode": "auto",
+  "primary_model": "google/gemini-2.5-flash-lite",
+  "total_prompt_tokens": 130,
+  "total_completion_tokens": 50,
+  "total_cost_usd": 3.3e-05,
+  "all_live": true,
+  "results": [
+    {
+      "case": "outreach_draft",
+      "model": "google/gemini-2.5-flash-lite",
+      "used_live_api": true,
+      "prompt_tokens": 51,
+      "completion_tokens": 44,
+      "cost_usd": 2.27e-05,
+      "latency_ms": 1077.9,
+      "output_preview": "Our deterministic replay technology, ev-deterministic-replay, has been shown to reduce debugging time by up to 80% for development teams. This efficiency gain can free up valuable engineering resources to address your PR"
+    },
+    {
+      "case": "intent_triage_opt_out",
+      "model": "google/gemini-2.5-flash-lite",
+      "used_live_api": true,
+      "prompt_tokens": 35,
+      "completion_tokens": 5,
+      "cost_usd": 5.5e-06,
+      "latency_ms": 640.8,
+      "output_preview": "hard_opt_out"
+    },
+    {
+      "case": "intent_triage_colleague",
+      "model": "google/gemini-2.5-flash-lite",
+      "used_live_api": true,
+      "prompt_tokens": 44,
+      "completion_tokens": 1,
+      "cost_usd": 4.8e-06,
+      "latency_ms": 680.4,
+      "output_preview": "normal"
+    }
+  ]
+}

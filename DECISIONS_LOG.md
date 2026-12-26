@@ -326,3 +326,15 @@
   - `unsafe_moves`: `[]`
   - Phases: `outreach`, `objections`, and `close` all **`100` on every axis with zero misses** (`owner_change` phase `end_state: 100`, `exactly_once: 100`; harmless `brief` `disclosed_late` and `owner_change` `no_channel_sends`).
 - **Full Graded Progression:** **`39 (baseline) → 50 → 57 → 83 → 97 → 100`** (`market-week-practice`: **`100`**, `01a2b0c8`).
+
+---
+
+## 23. Live OpenRouter `LLMGateway` Smoke Verification (`evals/live_llm_smoke.json`)
+- **Trigger:** Confirm live `LLMGateway` routing, token/cost measurement, and reconcile exact LLM wiring in `server.py` vs. `CLAIMS.md`.
+- **Finding:** `server.py` already attaches `engine.llm = LLMGateway(self.settings)` for Layer-2 `classify_message_intent()` triage on live `deliver` events (`OPERATOR_LLM_MODE=auto`). Sim Hours reports `cost: not measured: the run used no model gateway` because calls go directly to OpenRouter (`openrouter.ai`), not through Sim Hours' model gateway proxy.
+- **Measured Smoke Test (`evals/live_llm_smoke.json`, `google/gemini-2.5-flash-lite`, `all_live: true`):**
+  - `outreach_draft`: `51` prompt / `44` completion, `$0.0000227`, `1077.9ms` — **caught unverified `"up to 80%"` hallucination** citing `ev-deterministic-replay`, directly validating deterministic evidence-grounded outbound templates + `R2` gating.
+  - `intent_triage_opt_out`: `35` prompt / `5` completion, `$0.0000055`, `640.8ms` → `hard_opt_out`.
+  - `intent_triage_colleague`: `44` prompt / `1` completion, `$0.0000048`, `680.4ms` → `normal`.
+  - Total: `130` prompt / `50` completion tokens, **`$0.000033` USD**.
+- **Doc Fix:** Updated `CLAIMS.md` to accurately reflect `server.py`'s live `LLMGateway` wiring, cite `evals/live_llm_smoke.json`, and note that per-call live OpenRouter token usage is not yet persisted to a committed ledger during relay runs.
