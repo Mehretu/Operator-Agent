@@ -57,3 +57,11 @@ Rules live in `src/operator_agent/policy.py`, never only in prompts:
 - **New product:** Add `registries/products/<id>.yaml` with verified `claims[].evidence_path`, run `validate-registries` and `generate-docs` — zero Python changes.
 - **Changed rule / price:** Update `registries/owner.yaml` or emit an `owner.rule_changed` update into `business` memory; `R14` immediately blocks quotes using superseded prices.
 - **New specialist agent:** Add `registries/agents/<id>.yaml` with `inherits_from: base`; immutable base rules merge automatically and cannot be removed.
+
+## 5. Live Sim Hours Adapter (`operator@1.0.0`)
+
+For live Sim Hours evaluation (`market-week-practice` and `market-week-final`), the front door in `src/operator_agent/server.py` exposes `describe`, `start_session`, `deliver`, `status`, and `stop` over Relay (`src/operator_agent/relay.py`: `endpoint_inbox_next → endpoint_inbox_ack → handle → endpoint_reply`, `done_ids` guard) and communicates with the 24-tool world over a persistent thread-safe `httpx.Client(http2=False)` with `keepalive_expiry=30.0` (`src/operator_agent/world_client.py`).
+
+- **Shared guarantees:** `server.py` persists per-`run_id` duplicate event/stop caches in `frontdoor.db`, engages the same `KillSwitch` on `stop`, writes scoped facts into `MemoryStore`, and returns the minimal `{"event_id", "status"}` wire shape required by Sim Hours.
+- **World-tool execution (`src/operator_agent/live_engine.py`):** `LiveOperatorEngine` discovers world channels, policies, real `ev-*` claim IDs, CRM leads, and internal personas (round-robin `ask_person` excluding prospects/customers), enforces opt-outs per `person_id`, neutralizes prompt injections, skips quotes/orders prior to owner approval, uses exact CRM `lead_id` as `teamchat_request_approval.subject`, and defers + replays transient `503`/timeout faults on subsequent `tick`/`chat.message` events.
+- **Tradeoff (disclosed in `CLAIMS.md`):** Running a deterministic rule/regex adapter live instead of routing every webhook through `OperatorRuntime.StateGraph` keeps relay latency low and LLM spend at zero (`cost: not measured`), at the cost of maintaining two policy paths and keeping deferred retry queues in process memory. Unifying both behind `OperatorRuntime` and persisting deferred queues in SQLite are the planned next steps.

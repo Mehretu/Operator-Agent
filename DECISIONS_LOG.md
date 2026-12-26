@@ -301,3 +301,12 @@
     - Added `price_below_policy` upgrade safety net in `_flush_deferred()` to retry at `self.min_price_cents` (price currently in force per `R1`/`R11`) if a deferred order ever crosses an `owner.changed` price increase.
     - Checked `_current_crm_stage(lead_id) != "pilot_ordered"` before `crm_upsert_lead("pilot_ordered")` in `approval.decided` to eliminate the harmless `invalid_stage_transition` log warning after `crm_submit_delivery_order`.
   - `tests/test_live_engine.py`: Added `quote_timeout_once` in `_OutageWorld` to assert `_flush_deferred()` retries past a transient `TimeoutError("timed out")` on `crm_create_quote` and completes the deferred order.
+
+---
+
+## 21. Codebase Rubric Alignment (`CLAIMS.md` & `ARCHITECTURE.md`)
+- **Trigger:** Pre-submission audit against the 6 codebase rubric rows (especially the undisclosed-gap cap at `3` and stale claim contradictions).
+- **What Changed:**
+  - `CLAIMS.md`: Updated stale `9/9 pytest` → `14/14` and replaced outdated *"pending"* statements with verified Sim Hours run IDs and debrief scores (`01a2b0c8` `100`, `01a2b0e9` `50`, `01a2b12b` `57`, `01a2b16d` `83`, `01a2b1b9` `97`); candidly disclosed the dual execution path (`OperatorRuntime` vs. `LiveOperatorEngine`), unmeasured Sim Hours LLM cost, in-memory deferred queues, organizer feedback on `subject == lead_id`, and `brief` `disclosed_late` tradeoff.
+  - `ARCHITECTURE.md`: Added Section 5 documenting the live `operator@1.0.0` adapter (`server.py`, `relay.py`, `world_client.py`, `live_engine.py`) and its tradeoff alongside `OperatorRuntime.StateGraph`.
+- **Verified Clean:** Zero emails/PII found in `traces/sales_week.jsonl` or `memory/week_*.json`; zero `.env`, `data/`, or `*.db` files tracked in git.
