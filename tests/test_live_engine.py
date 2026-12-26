@@ -451,7 +451,7 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
 def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
     """Sim Hours injects event-scoped 503 service_unavailable; never request owner approval on outage, replay on tick!"""
     mem = MemoryStore(tmp_path / "defer_503.db")
-    state = {"crm_down": True, "cal_down": True}
+    state = {"crm_down": True, "cal_down": True, "quote_timeout_once": True}
 
     class _OutageWorld:
         def __init__(self):
@@ -479,6 +479,9 @@ def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
                 ]}
             if name == "crm_get_lead":
                 return {"lead": {"lead_id": args.get("lead_id"), "stage": "call_booked"}}
+            if name == "crm_create_quote" and not state["crm_down"] and state["quote_timeout_once"]:
+                state["quote_timeout_once"] = False
+                raise TimeoutError("timed out")
             if name == "crm_submit_delivery_order" and state["crm_down"]:
                 return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
             if name == "calendar_list_slots":

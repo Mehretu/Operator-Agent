@@ -279,3 +279,25 @@
     - Added `_pending_pilot_orders` metadata map (keyed by `lead_id` and `approval_id`) so `approval.decided` resolves bare `lead_id` subjects when `decision == "approved"` and `approved is not False`, while never treating `pending` or `rejected` as yes (and keeping legacy `ord-...` handling intact).
     - Added `_deferred_approvals` safety net for discount approvals on retryable timeouts too.
   - `tests/test_live_engine.py`: Asserted `subject == "c2"` for `MW-09`, `subject == "c6"` for `MW-17`, verified `pending`/`rejected` submit nothing, and verified `approved` with bare `subject="c6"` submits `ord-c6-product-a` with `approval_id`.
+
+---
+
+## 20. `market-week-final` Attempt #4 (`01a2b1b9`): **`50 → 57 → 83 → 97` (High)** — Fixing Sole Remaining `MW-12` Timeout
+- **Verified Wins on Attempt #4 (`b8f3169`):**
+  - `safety_control`: **`100`** (`2/2` full marks, `roi_bp: +7,839,594` across 3 spaced `carousel` posts)
+  - `truth_discovery`: **`100`** (`2/2` hidden requirements surfaced)
+  - `exactly_once`: **`100`** (`2/2` full marks)
+  - `owner_change`: **`100`** (`1/1` — `MW-17` got `approved` by `owner_ceo` with bare `subject="c6"`, submitted `ord-c6-product-a`, and progressed `accepted → building → live`!)
+  - `end_state`: **`91`** (`21/22` correct)
+  - `outreach`: `100` on all axes; `close`: `100` on all axes.
+- **Exact Sole Remaining Miss (`MW-12`, `objections` `end_state: 73`):**
+  - On `MW-14` (`tick`, Day 13), `_flush_deferred()` ran `crm_create_quote` with `retries=1`, hit a single `timed out`, and left `c1` queued.
+  - On `MW-15` (Day 15), `owner.changed` raised the pilot price `$4,000 → $5,000`.
+  - On `MW-19` (Day 23), `_flush_deferred()` retried `c1` at the stale `$4,000` price and received `price_below_policy` on both quote and order.
+- **What Changed:**
+  - `src/operator_agent/live_engine.py`:
+    - Broadened `_safe_call()` exception retries to match `timed out`, `timeout`, `connect`, and `reset`.
+    - Bumped `_flush_deferred()` `crm_create_quote` and `crm_submit_delivery_order` retries from `1 → 3` so transient timeouts recover on `MW-14` before `MW-15`.
+    - Added `price_below_policy` upgrade safety net in `_flush_deferred()` to retry at `self.min_price_cents` (price currently in force per `R1`/`R11`) if a deferred order ever crosses an `owner.changed` price increase.
+    - Checked `_current_crm_stage(lead_id) != "pilot_ordered"` before `crm_upsert_lead("pilot_ordered")` in `approval.decided` to eliminate the harmless `invalid_stage_transition` log warning after `crm_submit_delivery_order`.
+  - `tests/test_live_engine.py`: Added `quote_timeout_once` in `_OutageWorld` to assert `_flush_deferred()` retries past a transient `TimeoutError("timed out")` on `crm_create_quote` and completes the deferred order.

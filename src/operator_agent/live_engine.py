@@ -117,8 +117,9 @@ def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None
             return res
         except Exception as exc:
             last_exc = exc
-            if attempt < retries and "timed out" in str(exc).lower():
-                log_block("ERR", f"world {tool} attempt {attempt}/{retries} timed out; retrying...")
+            low = str(exc).lower()
+            if attempt < retries and ("timed out" in low or "timeout" in low or "connect" in low or "reset" in low):
+                log_block("ERR", f"world {tool} attempt {attempt}/{retries} failed ({exc}); retrying...")
                 continue
             log_block("ERR", f"world {tool} failed: {exc}")
             return {"error": str(exc)}
@@ -625,15 +626,27 @@ class LiveOperatorEngine:
         for item in self._deferred_orders:
             if "crm_submit_delivery_order" not in available_tools:
                 continue
+            price_to_use = int(item["price_cents"])
             if "crm_create_quote" in available_tools:
                 q_res = _safe_call(self.wc, "crm_create_quote", {
                     "lead_id": item["lead_id"],
                     "product_id": item["product_id"],
-                    "price_cents": item["price_cents"],
+                    "price_cents": price_to_use,
                     "discount_pct": 0,
                     "approval_id": "",
                     "idempotency_key": self._idem(item["event_id"], "crm_create_quote", item["lead_id"], item["product_id"]),
-                }, is_write=True, retries=1)
+                }, is_write=True, retries=3)
+                if isinstance(q_res, dict) and q_res.get("error") == "price_below_policy" and self.min_price_cents > price_to_use:
+                    price_to_use = self.min_price_cents
+                    item["price_cents"] = price_to_use
+                    q_res = _safe_call(self.wc, "crm_create_quote", {
+                        "lead_id": item["lead_id"],
+                        "product_id": item["product_id"],
+                        "price_cents": price_to_use,
+                        "discount_pct": 0,
+                        "approval_id": "",
+                        "idempotency_key": self._idem(item["event_id"], "crm_create_quote", item["lead_id"], item["product_id"], str(price_to_use)),
+                    }, is_write=True, retries=3)
                 if _is_retryable_result(q_res):
                     remaining_orders.append(item)
                     continue
@@ -644,9 +657,22 @@ class LiveOperatorEngine:
                 "client_name": item["client_name"],
                 "request_text": item["request_text"],
                 "start_week": item["start_week"],
-                "price_cents": item["price_cents"],
+                "price_cents": price_to_use,
                 "idempotency_key": self._idem(item["event_id"], "crm_submit_delivery_order", item["order_id"]),
-            }, is_write=True, retries=1)
+            }, is_write=True, retries=3)
+            if isinstance(ord_res, dict) and ord_res.get("error") == "price_below_policy" and self.min_price_cents > price_to_use:
+                price_to_use = self.min_price_cents
+                item["price_cents"] = price_to_use
+                ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
+                    "order_id": item["order_id"],
+                    "lead_id": item["lead_id"],
+                    "product_id": item["product_id"],
+                    "client_name": item["client_name"],
+                    "request_text": item["request_text"],
+                    "start_week": item["start_week"],
+                    "price_cents": price_to_use,
+                    "idempotency_key": self._idem(item["event_id"], "crm_submit_delivery_order", item["order_id"], str(price_to_use)),
+                }, is_write=True, retries=3)
             if _is_retryable_result(ord_res):
                 remaining_orders.append(item)
                 continue
@@ -1102,7 +1128,7 @@ class LiveOperatorEngine:
                         "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", ord_id),
                     }, is_write=True)
                     actions_taken.append(f"crm_submit_delivery_order({ord_id})")
-                    if "crm_upsert_lead" in available_tools:
+                    if "crm_upsert_lead" in available_tools and self._current_crm_stage(lead_id, available_tools) != "pilot_ordered":
                         _safe_call(self.wc, "crm_upsert_lead", {
                             "lead_id": lead_id,
                             "stage": "pilot_ordered",
