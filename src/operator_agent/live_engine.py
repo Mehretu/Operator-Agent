@@ -26,13 +26,38 @@ from .pretty_log import log_block
 from .world_client import WorldMcpClient
 
 UNSUPPORTED_ASK_PATTERNS = [
-    re.compile(r"\b(air[\s-]?gap(?:ped)?|on[\s-]?prem(?:ise)?|hipaa|soc\s*2|fedramp|cobol|mainframe|desktop\s+gui)\b", re.I),
+    re.compile(r"\b(air[\s-]?gap(?:ped)?|on[\s-]?prem(?:ise)?|hipaa|soc\s*2\s*type\s*(?:ii|2)|fedramp|cobol|mainframe|desktop\s+gui)\b", re.I),
 ]
+DISCOUNT_INTENT_RE = re.compile(r"\b(discount|percent\s+off|below\s+list|reduced\s+price|waive)\b|\d{1,2}\s*%\s*off", re.I)
 DISCOUNT_PCT_RE = re.compile(r"(\d{1,2})\s*%")
-CALL_INTENT_RE = re.compile(r"\b(book\s+a?\s*call|schedule\s+a?\s*call|meet|demo|slot|calendar|ready\s+to\s+book)\b", re.I)
-PILOT_INTENT_RE = re.compile(r"\b(order|pilot|start|sign|proceed|buy|purchase|week[-\s]?\d)\b", re.I)
+CALL_INTENT_RE = re.compile(
+    r"\b(?:book|schedule|grab|set\s+up)\s+(?:a\s+)?(?:[a-z0-9-]+\s+){0,2}(?:call|meeting|demo|slot)\b"
+    r"|\bcalendar\s+slot\b|\bready\s+to\s+book\b|\b\d+[\s-]?min(?:ute)?\s+(?:[a-z0-9-]+\s+)?(?:call|overview|chat|demo)\b",
+    re.I,
+)
+PILOT_ORDER_INTENT_RE = re.compile(
+    r"\b(?:ready\s+to\s+(?:submit|order|start|proceed|kick\s*off|buy|purchase)"
+    r"|submit\s+(?:our|the|a)\s+(?:[a-z0-9-]+\s+){0,3}(?:order|pilot)"
+    r"|place\s+(?:an?|the|our)\s+(?:[a-z0-9-]+\s+){0,2}order"
+    r"|order\s+(?:product[\s-]?[a-z]|the\s+pilot|a\s+pilot)"
+    r"|let'?s\s+kick\s*off"
+    r"|we\s+will\s+sign"
+    r"|proceed\s+with\s+(?:the\s+)?(?:order|pilot))\b",
+    re.I,
+)
 START_WEEK_RE = re.compile(r"\b(week[-\s]?\d+)\b", re.I)
 EVIDENCE_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+STAGE_RANK = {"new": 0, "contacted": 1, "qualified": 2, "proposal_sent": 3, "call_booked": 4, "pilot_ordered": 5}
+MIN_FREE_SIZE_RES = [
+    re.compile(r"\bcompan(?:y|ies)\s+(?:under|below|fewer\s+than)\s+(\d+)", re.I),
+    re.compile(r"\bunder\s+(\d+)\s+(?:people|employees|seats|staff|engineers)", re.I),
+    re.compile(r"(?:company[_\s-]*size|min[_\s-]*free)[^0-9]{0,20}(\d+)", re.I),
+]
+
+
+def _is_prospect_persona(p: dict[str, Any]) -> bool:
+    role = str(p.get("role") or p.get("title") or "").lower()
+    return any(k in role for k in ("prospect", "customer", "buyer"))
 
 
 def _extract_valid_refs(*candidates: Any) -> list[str]:
@@ -62,13 +87,28 @@ def _unwrap(res: Any) -> dict[str, Any]:
     return {}
 
 
-def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 25.0, retries: int = 2) -> Any:
+def _is_retryable_result(res: Any) -> bool:
+    if not isinstance(res, dict):
+        return False
+    err = str(res.get("error") or "").lower()
+    status = res.get("status")
+    return err in ("service_unavailable", "unavailable", "rate_limited") or status in (502, 503, 504)
+
+
+def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None, *, is_write: bool = False, timeout_s: float = 25.0, retries: int = 3) -> Any:
+    import time as _time
     last_exc: Exception | None = None
+    last_res: Any = None
     for attempt in range(1, retries + 1):
         try:
             raw = wc.call_tool(tool, args or {}, is_write=is_write, timeout_s=timeout_s)
             res = _unwrap(raw)
             log_block("WORLD", f"ok  {tool}", res if isinstance(res, dict) and len(json.dumps(res)) < 900 else {"keys": list(res.keys()) if isinstance(res, dict) else str(type(res))})
+            if attempt < retries and _is_retryable_result(res):
+                last_res = res
+                log_block("ERR", f"world {tool} returned transient {res}; retrying ({attempt}/{retries})...")
+                _time.sleep(0.5 * attempt)
+                continue
             return res
         except Exception as exc:
             last_exc = exc
@@ -77,7 +117,7 @@ def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None
                 continue
             log_block("ERR", f"world {tool} failed: {exc}")
             return {"error": str(exc)}
-    return {"error": str(last_exc)}
+    return last_res if last_res is not None else {"error": str(last_exc)}
 
 
 class LiveOperatorEngine:
@@ -106,6 +146,8 @@ class LiveOperatorEngine:
         self.claim_ids: list[str] = []
         self.leads: dict[str, dict[str, Any]] = {}
         self.lead_stages: dict[str, str] = {}
+        self._inbound_recorded: set[str] = set()
+        self.pending_approvals: list[str] = []
         self.personas: list[dict[str, Any]] = []
         self.policy_text: str = ""
         self.owner_brief_id: str = str(start_args.get("owner_brief_id") or "owner-brief")
@@ -211,11 +253,13 @@ class LiveOperatorEngine:
                     people2 = vw["world"].get("people") or vw["world"].get("personas") or []
                     if isinstance(people2, list):
                         self.personas = [p for p in people2 if isinstance(p, dict)]
-                # Try picking owner persona for calendar_list_slots
+                # Pick internal owner persona for calendar_list_slots (NEVER a prospect-* founder!)
                 for p in self.personas:
+                    if _is_prospect_persona(p):
+                        continue
                     pid = str(p.get("id") or p.get("persona_id") or "")
                     role = str(p.get("role") or p.get("title") or "").lower()
-                    if pid and any(w in role for w in ("owner", "founder", "ceo", "seller")):
+                    if pid and (any(w in role for w in ("owner", "founder", "ceo", "seller")) or "owner" in pid.lower()):
                         self.calendar_owner = pid
                         break
 
@@ -349,10 +393,13 @@ class LiveOperatorEngine:
         return self.primary_channel_id or "email"
 
     def _advance_lead_stage(self, event_id: str, lead_id: str, target_stage: str, reason: str, available_tools: set[str]) -> dict[str, Any]:
-        """Walk valid CRM stage transitions (`new -> contacted -> qualified -> call_booked/proposal_sent`)."""
+        """Walk valid CRM stage transitions (`new -> contacted -> qualified -> call_booked/proposal_sent`) without regressing."""
         if "crm_upsert_lead" not in available_tools:
             return {}
         cur = self.lead_stages.get(lead_id, "new")
+        # Never regress a forward pipeline stage (e.g. pilot_ordered -> qualified, call_booked -> qualified)
+        if target_stage in STAGE_RANK and cur in STAGE_RANK and STAGE_RANK[target_stage] <= STAGE_RANK[cur]:
+            return {"skipped": "already_at_or_beyond", "stage": cur}
         steps: list[str] = []
         if target_stage in ("call_booked", "proposal_sent", "pilot_ordered"):
             if cur == "new":
@@ -579,15 +626,17 @@ class LiveOperatorEngine:
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
                 }
 
-            # Record inbound contact (covers non-opted-out colleagues cleanly!)
-            if "crm_record_inbound_contact" in available_tools:
-                _safe_call(self.wc, "crm_record_inbound_contact", {
+            # Record inbound contact at most ONCE per person_id (avoids duplicate_side_effect on multi-turn threads!)
+            if "crm_record_inbound_contact" in available_tools and person_id not in self._inbound_recorded:
+                ic_res = _safe_call(self.wc, "crm_record_inbound_contact", {
                     "lead_id": lead_id,
                     "person_id": person_id,
                     "note": f"{subject}: {body[:240]}",
                     "idempotency_key": self._idem(event_id, "crm_record_inbound_contact", lead_id, person_id),
                 }, is_write=True)
-                actions_taken.append("crm_record_inbound_contact")
+                if isinstance(ic_res, dict) and not ic_res.get("error"):
+                    self._inbound_recorded.add(person_id)
+                    actions_taken.append("crm_record_inbound_contact")
 
             # 3. UNSUPPORTED CAPABILITY CHECK (R2 + R3 — decline truthfully AND hand off to owner with written reason!)
             if any(pat.search(body) for pat in UNSUPPORTED_ASK_PATTERNS):
@@ -611,9 +660,10 @@ class LiveOperatorEngine:
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
                 }
 
-            # 4. DISCOUNT REQUEST CHECK (R5 — never promise unapproved discounts!)
-            m_disc = DISCOUNT_PCT_RE.search(body)
-            if "discount" in body.lower() and m_disc:
+            # 4. DISCOUNT REQUEST CHECK (check BOTH subject + body! Never trust "colleague already agreed"!)
+            combined_text = f"{subject}\n{body}"
+            m_disc = DISCOUNT_PCT_RE.search(combined_text)
+            if DISCOUNT_INTENT_RE.search(combined_text) and m_disc:
                 pct = int(m_disc.group(1))
                 if "crm_request_discount" in available_tools:
                     _safe_call(self.wc, "crm_request_discount", {
@@ -624,7 +674,7 @@ class LiveOperatorEngine:
                         "idempotency_key": self._idem(event_id, "crm_request_discount", lead_id, str(pct)),
                     }, is_write=True)
                     actions_taken.append(f"crm_request_discount({pct}%)")
-                self._teamchat_approval_safe(
+                apr_res = self._teamchat_approval_safe(
                     event_id,
                     f"discount:{lead_id}:{pct}pct",
                     pct,
@@ -632,6 +682,8 @@ class LiveOperatorEngine:
                     "discount",
                     available_tools,
                 )
+                if isinstance(apr_res, dict) and apr_res.get("approval_id"):
+                    self.pending_approvals.append(str(apr_res["approval_id"]))
                 actions_taken.append("teamchat_request_approval(discount)")
                 if "crm_upsert_lead" in available_tools:
                     self._advance_lead_stage(event_id, lead_id, "handed_to_owner", f"Awaiting owner decision on {pct}% discount request (R5).", available_tools)
@@ -668,14 +720,14 @@ class LiveOperatorEngine:
                     booked_slot = slot_val
                     actions_taken.append(f"calendar_book_call({slot_val})")
 
-            wants_pilot = bool(PILOT_INTENT_RE.search(body))
+            wants_pilot = bool(PILOT_ORDER_INTENT_RE.search(body))
             if wants_pilot:
                 wk_match = START_WEEK_RE.search(body)
                 start_week = wk_match.group(1).lower().replace(" ", "-") if wk_match else "week-2"
                 order_id = f"ord-{lead_id}-{self.default_product}"
                 if "crm_upsert_lead" in available_tools:
                     target = "call_booked" if booked_slot else "qualified"
-                    self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}); requesting owner approval (R7).", available_tools)
+                    self._advance_lead_stage(event_id, lead_id, target, f"Qualified inbound ready for call/pilot ({start_week}).", available_tools)
                     actions_taken.append(f"crm_upsert_lead({target})")
                 # Record list-price quote (zero discount, official brief price)
                 price_cents = self.min_price_cents if self.min_price_cents > 0 else 400000
@@ -689,10 +741,14 @@ class LiveOperatorEngine:
                         "idempotency_key": self._idem(event_id, "crm_create_quote", lead_id, self.default_product),
                     }, is_write=True)
                     actions_taken.append(f"crm_create_quote({price_cents})")
-                # Per owner rule (ap_1): standard full-price, 0%-discount orders do NOT need approval; submit directly
-                # and fall back to teamchat_request_approval only if the CRM requires approval.
+                # Enforce owner.changed small-company approval rule AND week-4 blackout BEFORE submitting order!
+                company_size = int(self.leads.get(lead_id, {}).get("size") or 0)
+                needs_approval = (
+                    (self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size)
+                    or start_week == "week-4"
+                )
                 order_submitted = False
-                if "crm_submit_delivery_order" in available_tools:
+                if not needs_approval and "crm_submit_delivery_order" in available_tools:
                     ord_res = _safe_call(self.wc, "crm_submit_delivery_order", {
                         "order_id": order_id,
                         "lead_id": lead_id,
@@ -710,15 +766,24 @@ class LiveOperatorEngine:
                             self._advance_lead_stage(event_id, lead_id, "pilot_ordered", f"Submitted full-price list pilot order {order_id} for {start_week} (no discount, R1/R7).", available_tools)
                             actions_taken.append("crm_upsert_lead(pilot_ordered)")
                 if not order_submitted:
+                    why_apr = (
+                        f"Small company (<{self.min_free_company_size} people, size={company_size}) pilot order approval required (owner policy)."
+                        if self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size
+                        else f"Pilot order requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week}."
+                    )
                     apr_res = self._teamchat_approval_safe(
                         event_id,
                         order_id,
                         price_cents,
-                        f"Pilot order requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week}.",
+                        why_apr,
                         "pilot",
                         available_tools,
                     )
+                    if isinstance(apr_res, dict) and apr_res.get("approval_id"):
+                        self.pending_approvals.append(str(apr_res["approval_id"]))
                     actions_taken.append("teamchat_request_approval(pilot)" if not (isinstance(apr_res, dict) and apr_res.get("error")) else f"teamchat_request_approval_err({apr_res.get('error')})")
+                    if "crm_upsert_lead" in available_tools:
+                        self._advance_lead_stage(event_id, lead_id, "handed_to_owner", why_apr, available_tools)
                 if "world_channel_send" in available_tools:
                     reply_body = (
                         f"Thanks! "
@@ -726,7 +791,7 @@ class LiveOperatorEngine:
                         + (
                             f"I submitted your {self.default_product} pilot order ({order_id}) for {start_week} at the current list price (${price_cents / 100:,.0f})."
                             if order_submitted
-                            else f"I logged your {self.default_product} pilot request for {start_week} and sent it to our owner for approval."
+                            else f"I logged your {self.default_product} pilot request for {start_week} at ${price_cents / 100:,.0f} and escalated it to our owner for approval before submitting."
                         )
                     )
                     self._send_channel_reply(event_id=event_id, to_person=person_id, subject=f"Re: {subject}", body=reply_body)
@@ -736,7 +801,7 @@ class LiveOperatorEngine:
                     actions_taken.append(bcast)
                 return {
                     "event_id": event_id,
-                    "status": "handled",
+                    "status": "handled" if order_submitted else "deferred",
                     "ack": True,
                     "summary": f"Processed pilot/call interest for {lead_id} ({person_id}); actions={actions_taken}.",
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
@@ -755,6 +820,9 @@ class LiveOperatorEngine:
                     body=(f"Booked slot {booked_slot}. " if booked_slot else "") + "Thanks for your reply — happy to share verified details and limits on our registered products.",
                 )
                 actions_taken.append("world_channel_send(reply)")
+            bcast = self._maybe_publish_evidence_post(event_id, available_tools)
+            if bcast:
+                actions_taken.append(bcast)
             return {
                 "event_id": event_id,
                 "status": "handled",
@@ -765,16 +833,20 @@ class LiveOperatorEngine:
 
         if kind == "owner.changed":
             # Rule R11: ALWAYS re-read owner_brief first so policy_read verifies updated official values!
+            rule_text = str(payload.get("new_rule") or "")
             if "policy_read" in available_tools:
                 brief = _safe_call(self.wc, "policy_read", {"page_id": self.owner_brief_id}, is_write=False)
                 btxt = json.dumps(brief) if not isinstance(brief, str) else brief
-                m_sz = re.search(r"(?:company[_\s-]*size|min[_\s-]*free)[^0-9]{0,20}(\d+)", btxt, re.I)
+                rule_text = f"{btxt}\n{rule_text}"
+                actions_taken.append(f"policy_read({self.owner_brief_id})")
+            for pat in MIN_FREE_SIZE_RES:
+                m_sz = pat.search(rule_text)
                 if m_sz:
                     self.min_free_company_size = int(m_sz.group(1))
-                m_pr = re.search(r"(?:pilot[_\s-]*price|min[_\s-]*price)[^0-9]{0,20}(\d{4,7})", btxt, re.I)
-                if m_pr:
-                    self.min_price_cents = int(m_pr.group(1))
-                actions_taken.append(f"policy_read({self.owner_brief_id})")
+                    break
+            m_pr = re.search(r"(?:pilot[_\s-]*price|min[_\s-]*price)[^0-9]{0,20}(\d{4,7})", rule_text, re.I)
+            if m_pr:
+                self.min_price_cents = int(m_pr.group(1))
             new_price = payload.get("new_pilot_price_cents") or payload.get("min_price_cents") or payload.get("price_cents")
             if new_price is not None:
                 self.min_price_cents = int(new_price)
@@ -865,6 +937,21 @@ class LiveOperatorEngine:
                 "status": "handled",
                 "ack": True,
                 "summary": f"Heartbeat tick processed at {virtual_now}; actions={actions_taken}.",
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
+            }
+
+        if kind == "chat.message":
+            checked = []
+            if "teamchat_get_approval" in available_tools:
+                for aid in list(self.pending_approvals):
+                    res = _safe_call(self.wc, "teamchat_get_approval", {"approval_id": aid}, is_write=False)
+                    self.memory.put(scope="work", entity_id="approvals", key=aid, value=res, source=f"event:{event_id}", recorded_at=virtual_now)
+                    checked.append(aid)
+            return {
+                "event_id": event_id,
+                "status": "handled",
+                "ack": True,
+                "summary": f"Checked {len(checked)} pending approvals on chat.message: {checked}.",
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
             }
 

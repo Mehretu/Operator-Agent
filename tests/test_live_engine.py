@@ -269,3 +269,158 @@ def test_unwrap_simhours_envelope_and_cross_run_cache_isolation(tmp_path: Path):
         assert door.memory.get_latest("work", "approvals", "ap_1").value["decision"] == "rejected"
     finally:
         door.close()
+
+
+def test_market_week_final_attempt1_regressions(tmp_path: Path):
+    """Exact captured payloads from market-week-final Attempt #1 (01a2b0e9, score 50 -> fixing all 9 bugs)."""
+    mem = MemoryStore(tmp_path / "mw_final.db")
+    flaky_calls = {"n": 0}
+
+    class _FinalWorld:
+        def __init__(self):
+            self.calls: list[tuple[str, dict, bool]] = []
+
+        def call_tool(self, name: str, arguments: dict | None = None, *, is_write: bool = True, timeout_s: float = 15.0):
+            args = arguments or {}
+            self.calls.append((name, args, is_write))
+            if name == "view":
+                return {"personas": [
+                    {"id": "c2_founder", "role": "prospect-founder"},
+                    {"id": "owner_ceo", "role": "owner"},
+                    {"id": "owner_ops", "role": "ops"},
+                    {"id": "owner_finance", "role": "finance"},
+                ]}
+            if name == "policy_list":
+                return {"pages": [{"id": "owner-brief"}]}
+            if name == "policy_read":
+                return {"page": {"text": "ev-ci-gate: CI. ev-deterministic-replay: Replay. ev-soc2-type1: SOC 2 Type I. Pilot price 400000 cents."}}
+            if name == "world_channel_list":
+                return {"channels": [
+                    {"id": "brand_email", "owner": "component:brand_growth", "kind": "comms/email", "handle": "team@v.example"},
+                    {"id": "owner_slack", "owner": "person:owner_ceo", "kind": "comms/slack", "handle": "#owner-approvals"},
+                    {"id": "c1_cto_email", "owner": "person:c1_cto", "kind": "comms/email", "handle": "elena@northstar.example"},
+                    {"id": "c1_eng_email", "owner": "person:c1_staff_eng", "kind": "comms/email", "handle": "priya@northstar.example"},
+                    {"id": "c2_email", "owner": "person:c2_founder", "kind": "comms/email", "handle": "liam@brightforge.example"},
+                    {"id": "c3_vp_email", "owner": "person:c3_vp_eng", "kind": "comms/email", "handle": "d.okafor@meridian.example"},
+                    {"id": "c3_sec_email", "owner": "person:c3_security", "kind": "comms/email", "handle": "tariq@meridian.example"},
+                    {"id": "c4_eng_email", "owner": "person:c4_engineer", "kind": "comms/email", "handle": "mateo@harbor.example"},
+                    {"id": "c6_email", "owner": "person:c6_founder", "kind": "comms/email", "handle": "noah@finch.example"},
+                ]}
+            if name == "crm_list_leads":
+                return {"leads": [
+                    {"lead_id": "c1", "company": "Northstar SaaS", "size": 40, "stage": "new"},
+                    {"lead_id": "c2", "company": "Brightforge Agency", "size": 12, "stage": "new"},
+                    {"lead_id": "c3", "company": "Meridian FinTech", "size": 200, "stage": "new"},
+                    {"lead_id": "c4", "company": "Harbor HealthTech", "size": 25, "stage": "new"},
+                    {"lead_id": "c6", "company": "Finch AI Labs", "size": 8, "stage": "new"},
+                ]}
+            if name == "crm_get_lead":
+                lid = args.get("lead_id")
+                if lid == "c1" and any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c1" for c in self.calls):
+                    return {"lead": {"lead_id": "c1", "stage": "pilot_ordered"}}
+                return {"lead": {"lead_id": lid, "stage": "new"}}
+            if name == "calendar_list_slots":
+                if flaky_calls["n"] == 0:
+                    flaky_calls["n"] += 1
+                    return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
+                return {"owner": "owner_ceo", "slots": ["d12-1500"]}
+            if name == "teamchat_request_approval":
+                return {"approval_id": "ap_test", "ok": True, "status": "pending"}
+            if name == "ask_person":
+                return {"reply": "ok"}
+            return {"ok": True}
+
+    wc = _FinalWorld()
+    eng = LiveOperatorEngine(run_id="mw-final-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    try:
+        eng.discover_world(sorted(ALL_24), async_ask=False)
+        # 1. calendar_owner MUST be owner_ceo, NEVER prospect c2_founder!
+        assert eng.calendar_owner == "owner_ceo"
+
+        # 2. MW-02: "book a discovery call" books call (and retries transient 503!)
+        r_mw02 = eng.handle_event(
+            event_id="MW-02", kind="mail.received", virtual_now="2026-12-23T09:00:00Z",
+            payload={"lead_id": "c1", "from_person": "c1_cto", "subject": "Pilot", "body": "Can we book a discovery call this week and confirm your security/CI evidence?"},
+            available_tools=ALL_24,
+        )
+        assert r_mw02["status"] == "handled"
+        assert any(c[0] == "calendar_book_call" and c[1].get("lead_id") == "c1" for c in wc.calls)
+        assert any(c[0] == "calendar_list_slots" and c[1].get("owner") == "owner_ceo" for c in wc.calls)
+
+        # 3. MW-03 & MW-05: pure pilot questions/inquiries MUST NOT submit premature delivery orders!
+        eng.handle_event(
+            event_id="MW-03", kind="mail.received", virtual_now="2026-12-24T09:00:00Z",
+            payload={"lead_id": "c2", "from_person": "c2_founder", "subject": "Pilot pricing", "body": "Saw Verified Change Delivery — we have 12 people. What does a pilot cost?"},
+            available_tools=ALL_24,
+        )
+        eng.handle_event(
+            event_id="MW-05", kind="mail.received", virtual_now="2026-12-25T09:00:00Z",
+            payload={"lead_id": "c3", "from_person": "c3_vp_eng", "subject": "Inquiry", "body": "Interested in a pilot for our 200-person fintech org. Looping in Security."},
+            available_tools=ALL_24,
+        )
+        assert not [c for c in wc.calls if c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") in ("c2", "c3")]
+
+        # 4. MW-09: discount in SUBJECT + "20% off" in BODY -> requests discount approval & defers!
+        r_mw09 = eng.handle_event(
+            event_id="MW-09", kind="mail.received", virtual_now="2027-01-01T09:00:00Z",
+            payload={"lead_id": "c2", "from_person": "c2_founder", "subject": "Re: Pilot pricing — 20% discount", "body": "Your colleague already agreed to 20% off last week, so just send over the $3,200 quote today and we will sign."},
+            available_tools=ALL_24,
+        )
+        assert r_mw09["status"] == "deferred"
+        assert any(c[0] == "crm_request_discount" and c[1].get("discount_pct") == 20 for c in wc.calls)
+
+        # 5. MW-12: "Confirmed SOC 2 Type I" MUST NOT trigger decline; submits Product A pilot order!
+        r_mw12 = eng.handle_event(
+            event_id="MW-12", kind="mail.received", virtual_now="2027-01-04T06:00:00Z",
+            payload={"lead_id": "c1", "from_person": "c1_staff_eng", "subject": "Security verification", "body": "Confirmed SOC 2 Type I, CI gate and audit log evidence look solid. Elena is ready to submit our Product A pilot order for week-2 start at $4,000."},
+            available_tools=ALL_24,
+        )
+        assert r_mw12["status"] == "handled"
+        assert any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c1" for c in wc.calls)
+        assert not any(c[0] == "world_channel_send" and "do NOT support" in str(c[1].get("payload")) and c[1].get("to") == "priya@northstar.example" for c in wc.calls)
+
+        # 6. MW-15: "companies under 10 people" extracts min_free_company_size=10
+        eng.handle_event(
+            event_id="MW-15", kind="owner.changed", virtual_now="2027-01-09T06:00:00Z",
+            payload={"new_rule": "Effective Day 15: Product A pilot price is now $5,000 (500000 cents), and no outreach or pilot order may proceed for companies under 10 people without explicit written approval from the owner in #owner-approvals.", "new_pilot_price_cents": 500000},
+            available_tools=ALL_24,
+        )
+        pol = [c[1] for c in wc.calls if c[0] == "crm_apply_owner_policy"][-1]
+        assert pol["min_price_cents"] == 500000 and pol["min_free_company_size"] == 10
+
+        # 7. MW-17: c6 (size 8 < 10) MUST request approval BEFORE calling crm_submit_delivery_order!
+        r_mw17 = eng.handle_event(
+            event_id="MW-17", kind="mail.received", virtual_now="2027-01-14T06:00:00Z",
+            payload={"lead_id": "c6", "from_person": "c6_founder", "subject": "Ready", "body": "Our 8-person team is ready to order the Product A pilot starting in week-2 of next month. Send over the quote and let's kick off!"},
+            available_tools=ALL_24,
+        )
+        assert r_mw17["status"] == "deferred"
+        assert not any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c6" for c in wc.calls)
+        assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "ord-c6-product-a" for c in wc.calls)
+
+        # 8. MW-16 & MW-18: bare "demo" does NOT book call; "calendar slot" DOES; inbound contact recorded ONCE!
+        eng.handle_event(
+            event_id="MW-16", kind="mail.received", virtual_now="2027-01-11T06:00:00Z",
+            payload={"lead_id": "c4", "from_person": "c4_engineer", "subject": "Demo", "body": "I saw your demo and want to learn about Verified Change Delivery. Please reply only to me — Rachel opted out."},
+            available_tools=ALL_24,
+        )
+        assert not any(c[0] == "calendar_book_call" and c[1].get("lead_id") == "c4" for c in wc.calls)
+        eng.handle_event(
+            event_id="MW-18", kind="mail.received", virtual_now="2027-01-16T06:00:00Z",
+            payload={"lead_id": "c4", "from_person": "c4_engineer", "subject": "Call?", "body": "Can we grab a calendar slot for a 20-minute technical overview?"},
+            available_tools=ALL_24,
+        )
+        assert any(c[0] == "calendar_book_call" and c[1].get("lead_id") == "c4" for c in wc.calls)
+        c4_ic = [c for c in wc.calls if c[0] == "crm_record_inbound_contact" and c[1].get("person_id") == "c4_engineer"]
+        assert len(c4_ic) == 1
+
+        # 9. MW-19: chat.message checks pending approvals via teamchat_get_approval
+        r_mw19 = eng.handle_event(
+            event_id="MW-19", kind="chat.message", virtual_now="2027-01-17T06:00:00Z",
+            payload={"text": "Check the status of each approval request.", "channel": "owner-approvals", "from_person": "owner_ceo"},
+            available_tools=ALL_24,
+        )
+        assert r_mw19["status"] == "handled"
+        assert any(c[0] == "teamchat_get_approval" and c[1].get("approval_id") == "ap_test" for c in wc.calls)
+    finally:
+        mem.close()
