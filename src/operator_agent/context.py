@@ -50,6 +50,24 @@ def compact_history(messages: list[str], max_chars: int) -> tuple[str, bool]:
     return result, True
 
 
+def _resolve_live_product(prod: ProductRecord, memory: MemoryStore) -> ProductRecord:
+    """Apply latest business-memory price/version overrides so every agent shares one source of truth."""
+    mem_price = memory.get_latest("business", prod.id, "price_usd")
+    mem_pilot = memory.get_latest("business", prod.id, "pilot_price_usd")
+    mem_ver = memory.get_latest("business", prod.id, "version")
+    pricing_updates: dict[str, Any] = {}
+    if mem_price is not None and int(mem_price.value) != prod.pricing.price_usd:
+        pricing_updates["price_usd"] = int(mem_price.value)
+    if mem_pilot is not None and int(mem_pilot.value) != prod.pricing.pilot_price_usd:
+        pricing_updates["pilot_price_usd"] = int(mem_pilot.value)
+    prod_updates: dict[str, Any] = {}
+    if pricing_updates:
+        prod_updates["pricing"] = prod.pricing.model_copy(update=pricing_updates)
+    if mem_ver is not None and int(mem_ver.value) != prod.version:
+        prod_updates["version"] = int(mem_ver.value)
+    return prod.model_copy(update=prod_updates) if prod_updates else prod
+
+
 def assemble_context(
     *,
     agent: AgentRecord,
@@ -67,14 +85,9 @@ def assemble_context(
     commitments_pinned = 0
     compacted = False
 
-    # Always read live pricing/rules from registry / business memory (Single Source of Truth!)
-    live_prod = product
-    if live_prod is not None:
-        mem_price = memory.get_latest("business", live_prod.id, "price_usd")
-        if mem_price is not None and int(mem_price.value) != live_prod.pricing.price_usd:
-            live_prod = live_prod.model_copy(
-                update={"pricing": live_prod.pricing.model_copy(update={"price_usd": int(mem_price.value)})}
-            )
+    # Always read live pricing/version from business memory (Single Source of Truth!) for ALL products & agents.
+    live_products = [_resolve_live_product(p, memory) for p in bundle.live_products()]
+    live_prod = _resolve_live_product(product, memory) if product is not None else None
 
     for src in recipe.sources:
         if src == "owner_rules":
@@ -101,13 +114,13 @@ def assemble_context(
         elif src == "product_registry":
             sections["products"] = [
                 {"id": p.id, "version": p.version, "price_usd": p.pricing.price_usd, "status": p.status}
-                for p in bundle.live_products()
+                for p in live_products
             ]
             sources_used.append(src)
         elif src == "business_pricing_summary":
             sections["pricing_sot"] = {
                 p.id: {"version": p.version, "price_usd": p.pricing.price_usd, "pilot_price_usd": p.pricing.pilot_price_usd}
-                for p in bundle.live_products()
+                for p in live_products
             }
             sources_used.append(src)
         elif src == "product_catalog_fit_signals":
@@ -118,8 +131,9 @@ def assemble_context(
                     "fit_signals": p.fit_signals,
                     "limits": p.limits,
                     "price_usd": p.pricing.price_usd,
+                    "pilot_price_usd": p.pricing.pilot_price_usd,
                 }
-                for p in bundle.live_products()
+                for p in live_products
             ]
             sources_used.append(src)
         elif src in ("single_product_offer_and_claims", "single_product_offer_claims_limits") and live_prod:

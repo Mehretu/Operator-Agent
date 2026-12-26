@@ -129,11 +129,14 @@ def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None
 class LiveOperatorEngine:
     """Connects `OperatorFrontDoor` (`operator@1.0.0`) to Sim Hours' live 24-tool Market Week world."""
 
-    def __init__(self, *, run_id: str, wc: WorldMcpClient, memory: MemoryStore, start_args: dict[str, Any]):
+    def __init__(self, *, run_id: str, wc: WorldMcpClient, memory: MemoryStore, start_args: dict[str, Any], require_pilot_approval: bool = True):
         self.run_id = run_id
         self.wc = wc
         self.memory = memory
         self.start_args = start_args
+        # Fail-closed default True matches owner.yaml R7 (every paid pilot waits for explicit owner approval).
+        # The Sim Hours Market Week world adapter explicitly passes False when its owner brief allows direct standard list-price orders.
+        self.require_pilot_approval: bool = bool(require_pilot_approval)
         self.products: list[str] = [str(p) for p in (start_args.get("products") or ["product-a"])]
         self.default_product: str = self.products[0]
         self.min_price_cents: int = 0
@@ -166,6 +169,32 @@ class LiveOperatorEngine:
         self._teamchat_dead: bool = False
         self._deliver_busy = threading.Event()
         self.llm = None
+        self._load_queues()
+
+    def _queue_entity(self) -> str:
+        return f"live:{self.run_id}"
+
+    def _save_queues(self) -> None:
+        """Persist deferred retry queues & pending pilot approvals in SQLite MemoryStore across restarts."""
+        ent = self._queue_entity()
+        self.memory.put(scope="work", entity_id=ent, key="deferred_orders", value=self._deferred_orders, source="live_engine")
+        self.memory.put(scope="work", entity_id=ent, key="deferred_bookings", value=self._deferred_bookings, source="live_engine")
+        self.memory.put(scope="work", entity_id=ent, key="deferred_approvals", value=self._deferred_approvals, source="live_engine")
+        self.memory.put(scope="work", entity_id=ent, key="pending_pilot_orders", value=self._pending_pilot_orders, source="live_engine")
+        self.memory.put(scope="work", entity_id=ent, key="pending_approvals", value=self.pending_approvals, source="live_engine")
+
+    def _load_queues(self) -> None:
+        ent = self._queue_entity()
+        for key, attr, default in (
+            ("deferred_orders", "_deferred_orders", []),
+            ("deferred_bookings", "_deferred_bookings", []),
+            ("deferred_approvals", "_deferred_approvals", []),
+            ("pending_pilot_orders", "_pending_pilot_orders", {}),
+            ("pending_approvals", "pending_approvals", []),
+        ):
+            rec = self.memory.get_latest("work", ent, key)
+            if rec is not None and isinstance(rec.value, type(default)):
+                setattr(self, attr, rec.value)
 
     def _idem(self, *parts: str) -> str:
         return make_idempotency_key(self.run_id, *parts)
@@ -701,6 +730,7 @@ class LiveOperatorEngine:
         try:
             return self._handle_event_inner(event_id=event_id, kind=kind, virtual_now=virtual_now, payload=payload, available_tools=available_tools)
         finally:
+            self._save_queues()
             self._deliver_busy.clear()
 
     def _handle_event_inner(self, *, event_id: str, kind: str, virtual_now: str | None, payload: dict[str, Any], available_tools: set[str]) -> dict[str, Any]:
@@ -886,7 +916,8 @@ class LiveOperatorEngine:
                 # Enforce owner.changed small-company approval rule AND week-4 blackout BEFORE ANY quote/order!
                 company_size = int(self.leads.get(lead_id, {}).get("size") or 0)
                 needs_approval = (
-                    (self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size)
+                    self.require_pilot_approval
+                    or (self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size)
                     or start_week == "week-4"
                 )
                 order_submitted = False

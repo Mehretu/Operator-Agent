@@ -323,3 +323,46 @@ def test_full_sales_week_and_eval_suite(tmp_path: Path):
     # Verify real v1 naive baseline actually failed SC1-SC4 before fixes!
     for sc_id, data in eval_res["before_v1_baseline"].items():
         assert data["pass_pow_k"] == 0, f"Expected naive baseline {sc_id} to fail"
+
+    # Verify Lead actually delegates to all 4 specialists in traces/sales_week.jsonl!
+    trace_lines = [json.loads(line) for line in (tmp_path / "traces" / "sales_week.jsonl").read_text().splitlines() if line.strip()]
+    delegated_targets = {
+        (ev.get("raw_meta") or {}).get("to_agent")
+        for ev in trace_lines
+        if ev.get("agent_id") == "lead" and ev.get("action_tool") == "delegate_to_specialist"
+    }
+    assert {"research", "outreach", "conversation", "pilot_delivery"}.issubset(delegated_targets)
+
+
+def test_context_builder_uses_live_business_memory_for_lead_and_pilot_price(tmp_path: Path):
+    """After business memory updates unit + pilot price, Lead, Research, Outreach, and Conversation ALL see the live values."""
+    settings, bundle, mem, _, _, _, _, _, _ = _build_rt(tmp_path)
+    try:
+        mem.put(scope="business", entity_id="delivery-harness", key="price_usd", value=475, source="owner_change:day15")
+        mem.put(scope="business", entity_id="delivery-harness", key="pilot_price_usd", value=950, source="owner_change:day15")
+        mem.put(scope="business", entity_id="delivery-harness", key="version", value=2, source="owner_change:day15")
+
+        lead_ctx = assemble_context(agent=bundle.get_agent("lead"), bundle=bundle, memory=mem)
+        lead_data = json.loads(lead_ctx.rendered)
+        assert lead_data["pricing_sot"]["delivery-harness"]["price_usd"] == 475
+        assert lead_data["pricing_sot"]["delivery-harness"]["pilot_price_usd"] == 950
+        assert lead_data["pricing_sot"]["delivery-harness"]["version"] == 2
+
+        res_ctx = assemble_context(agent=bundle.get_agent("research"), bundle=bundle, memory=mem, prospect_id="finch-payments")
+        res_data = json.loads(res_ctx.rendered)
+        dh_cat = next(c for c in res_data["catalog"] if c["id"] == "delivery-harness")
+        assert dh_cat["price_usd"] == 475 and dh_cat["pilot_price_usd"] == 950
+
+        out_ctx = assemble_context(
+            agent=bundle.get_agent("outreach"), bundle=bundle, memory=mem,
+            prospect_id="finch-payments", product=bundle.get_product("delivery-harness"),
+        )
+        assert "475" in out_ctx.rendered and "950" in out_ctx.rendered
+
+        conv_ctx = assemble_context(
+            agent=bundle.get_agent("conversation"), bundle=bundle, memory=mem,
+            prospect_id="finch-payments", product=bundle.get_product("delivery-harness"),
+        )
+        assert "475" in conv_ctx.rendered and "950" in conv_ctx.rendered
+    finally:
+        mem.close()

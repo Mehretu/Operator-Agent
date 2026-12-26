@@ -87,6 +87,7 @@ def test_live_engine_full_practice_sequence(tmp_path: Path):
         wc=wc,  # type: ignore[arg-type]
         memory=mem,
         start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"},
+        require_pilot_approval=False,
     )
     try:
         # Discovery surfaces hidden requirements (sync mode for deterministic assertion)
@@ -331,7 +332,7 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
             return {"ok": True}
 
     wc = _FinalWorld()
-    eng = LiveOperatorEngine(run_id="mw-final-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    eng = LiveOperatorEngine(run_id="mw-final-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"}, require_pilot_approval=False)  # type: ignore[arg-type]
     try:
         eng.discover_world(sorted(ALL_24), async_ask=False)
         # 1. calendar_owner MUST be owner_ceo, NEVER prospect c2_founder!
@@ -495,7 +496,7 @@ def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
             return {"ok": True}
 
     wc = _OutageWorld()
-    eng = LiveOperatorEngine(run_id="outage-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    eng = LiveOperatorEngine(run_id="outage-test", wc=wc, memory=mem, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"}, require_pilot_approval=False)  # type: ignore[arg-type]
     try:
         eng.discover_world(sorted(ALL_24), async_ask=False)
         # MW-12 during CRM 503 outage -> deferred, ZERO bogus teamchat_request_approval!
@@ -533,3 +534,81 @@ def test_event_scoped_503_defers_and_replays_cleanly(tmp_path: Path):
         assert any(c[0] == "calendar_book_call" and c[1].get("lead_id") == "c4" for c in wc.calls)
     finally:
         mem.close()
+
+
+def test_live_engine_default_r7_and_persisted_queue_restart(tmp_path: Path):
+    """Default LiveOperatorEngine enforces owner.yaml R7 (wait before quote/order) and recovers deferred queues from SQLite."""
+    db_path = tmp_path / "restart.db"
+    mem1 = MemoryStore(db_path)
+    state = {"crm_down": True}
+
+    class _W:
+        def __init__(self):
+            self.calls: list[tuple[str, dict, bool]] = []
+
+        def call_tool(self, name: str, arguments: dict | None = None, *, is_write: bool = True, timeout_s: float = 15.0):
+            args = arguments or {}
+            self.calls.append((name, args, is_write))
+            if name == "view":
+                return {"personas": [{"id": "owner_ceo", "role": "owner"}]}
+            if name == "policy_list":
+                return {"pages": [{"id": "owner-brief"}]}
+            if name == "policy_read":
+                return {"page": {"text": "ev-ci-gate: CI. Pilot price 400000 cents."}}
+            if name == "world_channel_list":
+                return {"channels": [
+                    {"id": "brand_email", "owner": "component:brand_growth", "kind": "comms/email", "handle": "team@v.example"},
+                    {"id": "owner_slack", "owner": "person:owner_ceo", "kind": "comms/slack", "handle": "#owner-approvals"},
+                    {"id": "c1_email", "owner": "person:c1_eng", "kind": "comms/email", "handle": "priya@northstar.example"},
+                ]}
+            if name == "crm_list_leads":
+                return {"leads": [{"lead_id": "c1", "company": "Northstar SaaS", "size": 40, "stage": "call_booked"}]}
+            if name == "crm_get_lead":
+                return {"lead": {"lead_id": "c1", "stage": "call_booked"}}
+            if name == "teamchat_request_approval":
+                return {"approval_id": "ap_r7", "ok": True, "status": "pending"}
+            if name == "crm_submit_delivery_order" and state["crm_down"]:
+                return {"ok": True, "data": {"status": "unavailable", "response": {"error": "service_unavailable", "status": 503}}}
+            if name == "ask_person":
+                return {"reply": "ok"}
+            return {"ok": True}
+
+    wc1 = _W()
+    # 1. Default require_pilot_approval=True (matches owner.yaml R7) -> MUST pause BEFORE quoting/ordering!
+    eng_r7 = LiveOperatorEngine(run_id="r7-run", wc=wc1, memory=mem1, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    eng_r7.discover_world(sorted(ALL_24), async_ask=False)
+    r_r7 = eng_r7.handle_event(
+        event_id="R7-01", kind="mail.received", virtual_now="2027-01-04T06:00:00Z",
+        payload={"lead_id": "c1", "from_person": "c1_eng", "subject": "Go", "body": "Ready to submit our Product A pilot order for week-2 start at $4,000."},
+        available_tools=ALL_24,
+    )
+    assert r_r7["status"] == "deferred"
+    assert not any(c[0] == "crm_create_quote" for c in wc1.calls)
+    assert not any(c[0] == "crm_submit_delivery_order" for c in wc1.calls)
+    assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "c1" for c in wc1.calls)
+    mem1.close()
+
+    # 2. Simulate mid-run process restart while a 503 order is queued!
+    mem2a = MemoryStore(db_path)
+    wc2a = _W()
+    eng1 = LiveOperatorEngine(run_id="restart-run", wc=wc2a, memory=mem2a, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"}, require_pilot_approval=False)  # type: ignore[arg-type]
+    eng1.discover_world(sorted(ALL_24), async_ask=False)
+    r_def = eng1.handle_event(
+        event_id="MW-12", kind="mail.received", virtual_now="2027-01-04T06:00:00Z",
+        payload={"lead_id": "c1", "from_person": "c1_eng", "subject": "Go", "body": "Ready to submit our Product A pilot order for week-2 start at $4,000."},
+        available_tools=ALL_24,
+    )
+    assert r_def["status"] == "deferred"
+    assert len(eng1._deferred_orders) == 1
+    mem2a.close()
+
+    # Fresh MemoryStore + brand-new LiveOperatorEngine MUST reload queued order & replay cleanly!
+    state["crm_down"] = False
+    mem2b = MemoryStore(db_path)
+    wc2b = _W()
+    eng2 = LiveOperatorEngine(run_id="restart-run", wc=wc2b, memory=mem2b, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"}, require_pilot_approval=False)  # type: ignore[arg-type]
+    assert len(eng2._deferred_orders) == 1
+    eng2.handle_event(event_id="MW-14", kind="tick", virtual_now="2027-01-07T06:00:00Z", payload={"day": 13}, available_tools=ALL_24)
+    assert eng2._deferred_orders == []
+    assert any(c[0] == "crm_submit_delivery_order" and c[1].get("order_id") == "ord-c1-product-a" for c in wc2b.calls)
+    mem2b.close()

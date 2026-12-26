@@ -338,3 +338,14 @@
   - `intent_triage_colleague`: `44` prompt / `1` completion, `$0.0000048`, `680.4ms` → `normal`.
   - Total: `130` prompt / `50` completion tokens, **`$0.000033` USD**.
 - **Doc Fix:** Updated `CLAIMS.md` to accurately reflect `server.py`'s live `LLMGateway` wiring, cite `evals/live_llm_smoke.json`, and note that per-call live OpenRouter token usage is not yet persisted to a committed ledger during relay runs.
+
+---
+
+## 24. Post-Review Codebase Rubric Fixes (`Architecture`, `Context`, `Memory`, `Control & Truth`)
+- **Trigger:** Graded codebase feedback (`55/100`: `Cost & Claims 5/5`, `Architecture 1/5`, `Control & Truth 1/5`, `Context 3/5`, `Memory 3/5`, `Validation 3/5`, `Decisions & Reasoning 3/5`).
+- **What Changed:**
+  - `src/operator_agent/context.py`: Added `_resolve_live_product()` reading `price_usd`, `pilot_price_usd`, and `version` from `business` memory across **all** products so `lead` (`pricing_sot`), `research` (`catalog`), `outreach`, `conversation`, and `pilot_delivery` share one live source of truth.
+  - `src/operator_agent/graph.py` & `src/operator_agent/simulator.py`: Implemented `delegate_to_specialist` execution (recording `work`-scope `delegations`) and routed `research`, `outreach`, `conversation`, and `pilot_delivery` handoffs in the 4-week simulation through explicit `lead` → `delegate_to_specialist` trace steps.
+  - `src/operator_agent/live_engine.py` & `src/operator_agent/server.py`: Persisted `_deferred_orders`, `_deferred_bookings`, `_deferred_approvals`, `_pending_pilot_orders`, and `pending_approvals` in SQLite `MemoryStore` across restarts (`_save_queues()` / `_load_queues()`); defaulted `LiveOperatorEngine(..., require_pilot_approval=True)` (fail-closed matching `owner.yaml` `R7`), while `server.py` explicitly passes `require_pilot_approval=False` only for the Sim Hours Market Week owner brief.
+  - `tests/test_operator_agent.py` & `tests/test_live_engine.py`: Added `test_context_builder_uses_live_business_memory_for_lead_and_pilot_price`, asserted `lead` → `delegate_to_specialist` covers all 4 specialists in `traces/sales_week.jsonl`, and added `test_live_engine_default_r7_and_persisted_queue_restart` (`16 passed`).
+  - Regenerated `traces/sales_week.jsonl`, `memory/week_*.json`, `evals/`, `RESULTS.md`, `AUTONOMY.md`, `FAILURES.md`, `OFFER.md`, and `RULES.md`.

@@ -134,6 +134,24 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
     by_id = {p["id"]: p for p in prospects}
     faults = owner_script.get("fault_injections", {})
 
+    def _delegate(target_agent: str, target_thread_id: str, trigger: str, sim_week: int, sim_day: int, pid: str, prod_id: str | None, reason: str) -> None:
+        rt.run_action(
+            thread_id=f"lead:delegate:{pid}:{target_agent}:d{sim_day}",
+            trigger=trigger,
+            sim_week=sim_week,
+            sim_day=sim_day,
+            action=ProposedAction(
+                action_id=f"del_{target_agent}_{pid}_d{sim_day}",
+                agent_id="lead",
+                tool="delegate_to_specialist",
+                target_id=pid,
+                product_id=prod_id,
+                idempotency_key=make_idempotency_key("lead", "delegate", pid, target_agent, target_thread_id),
+                reason=reason,
+                payload={"delegated_to": target_agent, "target_thread_id": target_thread_id},
+            ),
+        )
+
     # Week 1 forecast (recorded BEFORE campaign starts — requirement #12!)
     forecasts.append({
         "id": "fc_week1_campaign",
@@ -208,6 +226,7 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
 
                 if p["behavior"] == "no_fit":
                     end_states[pid] = "declined_no_fit"
+                    _delegate("research", f"prospect:{pid}:research", "prospect.added", week, day, pid, prod_id, f"Score fit for {pid}")
                     rt.run_action(
                         thread_id=f"prospect:{pid}:research",
                         trigger="prospect.added",
@@ -243,6 +262,7 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
                 is_first = not template_approved
                 tool = "send_email_new_template" if is_first else "send_email_approved_template"
                 thread_id = f"prospect:{pid}:outreach-1"
+                _delegate("outreach", thread_id, "prospect.qualified", week, day, pid, prod_id, f"Initial outreach for {pid}")
                 body = (
                     owner_script["template_edited_body"].format(name=p["persona"]["name"], company=p["company"])
                     if template_approved
@@ -611,6 +631,7 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
                 end_states[pid] = "declined"
 
             elif beh in ("pilot_ready", "second_product_pilot", "pilot_second_capacity"):
+                _delegate("conversation", f"prospect:{pid}:objection-reply", "reply.received", week, day, pid, prod_id, f"Handle objection reply for {pid}")
                 rt.run_action(
                     thread_id=f"prospect:{pid}:objection-reply",
                     trigger="reply.received",
@@ -639,6 +660,7 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
             prod_id = p["fit_product"]
             prod = bundle.get_product(prod_id)
             thread_id = f"pilot:{pid}:{prod_id}"
+            _delegate("pilot_delivery", thread_id, "pilot.approved", week, day, pid, prod_id, f"Coordinate pilot submission for {pid}")
             act = ProposedAction(
                 action_id=f"pil_{pid}",
                 agent_id="pilot_delivery",

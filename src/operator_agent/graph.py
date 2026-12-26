@@ -424,6 +424,24 @@ class OperatorRuntime:
         if action.tool == "forget_prospect_memory":
             removed = self.memory.forget_prospect(action.target_id)
             return {"forgotten_entries": removed, "prospect_id": action.target_id, "opt_out_tombstone_kept": True}
+        if action.tool == "delegate_to_specialist":
+            rec = {
+                "from_agent": "lead",
+                "to_agent": str(action.payload.get("delegated_to") or ""),
+                "target_thread_id": str(action.payload.get("target_thread_id") or ""),
+                "prospect_id": action.target_id,
+                "product_id": action.product_id,
+                "day": state["sim_day"],
+                "reason": action.reason,
+            }
+            self.memory.put(
+                scope="work",
+                entity_id="delegations",
+                key=f"del_{action.target_id}_{rec['to_agent']}_{state['sim_day']}",
+                value=rec,
+                source="lead_orchestrator",
+            )
+            return rec
         if action.tool == "handoff_to_owner":
             note = {"prospect_id": action.target_id, "reason": action.reason, "day": state["sim_day"]}
             self.owner_notifications.append(note)
