@@ -574,8 +574,11 @@ def test_live_engine_default_r7_and_persisted_queue_restart(tmp_path: Path):
             return {"ok": True}
 
     wc1 = _W()
-    # 1. Default require_pilot_approval=True (matches owner.yaml R7) -> MUST pause BEFORE quoting/ordering!
-    eng_r7 = LiveOperatorEngine(run_id="r7-run", wc=wc1, memory=mem1, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"})  # type: ignore[arg-type]
+    # 1. Default require_pilot_approval=True + real RegistryBundle -> calls policy.decide_tier() directly (matches owner.yaml R7)!
+    from operator_agent.config import load_settings
+    from operator_agent.registry import load_registries
+    real_bundle = load_registries(load_settings(), verify_evidence_files=False)
+    eng_r7 = LiveOperatorEngine(run_id="r7-run", wc=wc1, memory=mem1, start_args={"products": ["product-a"], "owner_brief_id": "owner-brief"}, bundle=real_bundle)  # type: ignore[arg-type]
     eng_r7.discover_world(sorted(ALL_24), async_ask=False)
     r_r7 = eng_r7.handle_event(
         event_id="R7-01", kind="mail.received", virtual_now="2027-01-04T06:00:00Z",

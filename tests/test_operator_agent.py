@@ -366,3 +366,71 @@ def test_context_builder_uses_live_business_memory_for_lead_and_pilot_price(tmp_
         assert "475" in conv_ctx.rendered and "950" in conv_ctx.rendered
     finally:
         mem.close()
+
+
+def test_true_process_restart_reconciles_in_flight_order_against_sqlite(tmp_path: Path):
+    """Close ALL stores & runtime mid-crash (after durable SQLite external write, before ledger complete),
+    reopen brand-new instances from disk, and verify reconciliation yields exactly 1 order with zero repeats."""
+    settings = load_settings(state_dir=tmp_path / "restart_state")
+    settings.state_dir.mkdir(parents=True, exist_ok=True)
+    bundle = load_registries(settings, verify_evidence_files=True)
+    deliv_db = settings.state_dir / "delivery.db"
+    mail_db = settings.state_dir / "mail.db"
+    tid = "pilot:finch:true-restart"
+    act = ProposedAction(
+        action_id="a_restart",
+        agent_id="pilot_delivery",
+        tool="submit_pilot_order",
+        target_id="finch-payments",
+        product_id="delivery-harness",
+        owner_approved=True,
+        idempotency_key=make_idempotency_key("finch-payments", "true-restart-order"),
+        payload={"spec_summary": "webhook handoff"},
+    )
+
+    # Instance #1: writes order to durable SQLite delivery.db, then crashes BEFORE idempotency.complete()!
+    mem1 = MemoryStore(settings.memory_db)
+    idem1 = IdempotencyLedger(settings.idempotency_db)
+    ks1 = KillSwitch(settings.kill_switch_file)
+    mail1 = MailSandbox(db_path=mail_db)
+    deliv1 = SandboxDeliveryChannel(db_path=deliv_db)
+    rt1 = OperatorRuntime(
+        bundle=bundle, memory=mem1, idempotency=idem1, kill_switch=ks1,
+        tracer=TraceLogger(tmp_path / "restart_trace.jsonl"), llm=LLMGateway(settings),
+        mail=mail1, delivery=deliv1, checkpoint_db=settings.checkpoint_db,
+    )
+    rt1.crash_points_armed.add("after_effect_before_complete")
+    with pytest.raises(CrashInjectedError):
+        rt1.run_action(thread_id=tid, trigger="pilot.approved", sim_week=2, sim_day=8, action=act)
+    # Simulate process exit: close EVERY handle!
+    rt1.close()
+    mem1.close()
+    idem1.close()
+    deliv1.close()
+    mail1.close()
+
+    # Instance #2: brand-new objects opened strictly from disk — zero shared in-memory state!
+    mem2 = MemoryStore(settings.memory_db)
+    idem2 = IdempotencyLedger(settings.idempotency_db)
+    ks2 = KillSwitch(settings.kill_switch_file)
+    mail2 = MailSandbox(db_path=mail_db)
+    deliv2 = SandboxDeliveryChannel(db_path=deliv_db)
+    rt2 = OperatorRuntime(
+        bundle=bundle, memory=mem2, idempotency=idem2, kill_switch=ks2,
+        tracer=TraceLogger(tmp_path / "restart_trace.jsonl"), llm=LLMGateway(settings),
+        mail=mail2, delivery=deliv2, checkpoint_db=settings.checkpoint_db,
+    )
+    try:
+        res = rt2.resume_after_crash(tid)
+        assert res["executed"] is True
+        assert res["result"]["reconciled"] is True
+        assert deliv2.submit_calls == 1
+        assert len(deliv2.orders_by_key) == 1
+        trace_rows = [json.loads(line) for line in (tmp_path / "restart_trace.jsonl").read_text().splitlines() if line.strip()]
+        assert any(r.get("outcome") == "reconciled_existing_effect" for r in trace_rows)
+    finally:
+        rt2.close()
+        mem2.close()
+        idem2.close()
+        deliv2.close()
+        mail2.close()

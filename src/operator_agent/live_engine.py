@@ -21,8 +21,10 @@ from typing import Any
 
 from .idempotency import make_idempotency_key
 from .memory import MemoryStore
-from .policy import classify_message_intent, detect_forget_request, detect_opt_out, detect_prompt_injection
+from .policy import classify_message_intent, decide_tier, detect_forget_request, detect_opt_out, detect_prompt_injection
 from .pretty_log import log_block
+from .registry import RegistryBundle
+from .schemas import ProposedAction
 from .world_client import WorldMcpClient
 
 UNSUPPORTED_ASK_PATTERNS = [
@@ -129,11 +131,12 @@ def _safe_call(wc: WorldMcpClient, tool: str, args: dict[str, Any] | None = None
 class LiveOperatorEngine:
     """Connects `OperatorFrontDoor` (`operator@1.0.0`) to Sim Hours' live 24-tool Market Week world."""
 
-    def __init__(self, *, run_id: str, wc: WorldMcpClient, memory: MemoryStore, start_args: dict[str, Any], require_pilot_approval: bool = True):
+    def __init__(self, *, run_id: str, wc: WorldMcpClient, memory: MemoryStore, start_args: dict[str, Any], require_pilot_approval: bool = True, bundle: RegistryBundle | None = None):
         self.run_id = run_id
         self.wc = wc
         self.memory = memory
         self.start_args = start_args
+        self.bundle = bundle
         # Fail-closed default True matches owner.yaml R7 (every paid pilot waits for explicit owner approval).
         # The Sim Hours Market Week world adapter explicitly passes False when its owner brief allows direct standard list-price orders.
         self.require_pilot_approval: bool = bool(require_pilot_approval)
@@ -915,8 +918,25 @@ class LiveOperatorEngine:
                 price_cents = self.min_price_cents if self.min_price_cents > 0 else 400000
                 # Enforce owner.changed small-company approval rule AND week-4 blackout BEFORE ANY quote/order!
                 company_size = int(self.leads.get(lead_id, {}).get("size") or 0)
+                # Shared policy gate: invoke `policy.decide_tier()` directly when a RegistryBundle is attached.
+                policy_waits = self.require_pilot_approval
+                if self.bundle is not None:
+                    dec = decide_tier(
+                        ProposedAction(
+                            action_id=f"live_pil_{event_id}",
+                            agent_id="pilot_delivery",
+                            tool="submit_pilot_order",
+                            target_id=lead_id,
+                            product_id=self.default_product if self.default_product in self.bundle.products else None,
+                            owner_approved=not self.require_pilot_approval,
+                            idempotency_key=self._idem(event_id, "policy_check", order_id),
+                        ),
+                        self.bundle,
+                        is_opted_out=self._is_person_opted_out(person_id),
+                    )
+                    policy_waits = dec.tier in ("wait", "never")
                 needs_approval = (
-                    self.require_pilot_approval
+                    policy_waits
                     or (self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size)
                     or start_week == "week-4"
                 )

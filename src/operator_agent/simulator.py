@@ -68,7 +68,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> SimulationSummary:
     # Fresh run databases under settings.state_dir
     settings.state_dir.mkdir(parents=True, exist_ok=True)
-    for db in (settings.checkpoint_db, settings.memory_db, settings.idempotency_db):
+    for db in (settings.checkpoint_db, settings.memory_db, settings.idempotency_db, settings.state_dir / "mail_sandbox.db", settings.state_dir / "delivery_sandbox.db"):
         if db.exists():
             db.unlink()
         for suffix in ("-wal", "-shm"):
@@ -91,8 +91,8 @@ def run_sales_week(settings: Settings, *, reset_artifacts: bool = True) -> Simul
     ks = KillSwitch(settings.kill_switch_file)
     tracer = TraceLogger(trace_path)
     llm = LLMGateway(settings)
-    mail = MailSandbox()
-    delivery = SandboxDeliveryChannel()
+    mail = MailSandbox(db_path=settings.state_dir / "mail_sandbox.db")
+    delivery = SandboxDeliveryChannel(db_path=settings.state_dir / "delivery_sandbox.db")
     rt = OperatorRuntime(
         bundle=bundle,
         memory=memory,

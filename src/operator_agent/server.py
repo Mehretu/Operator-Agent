@@ -356,9 +356,11 @@ class OperatorFrontDoor:
                                 self.world_tools_by_run[run_id] = set(tool_names)
                                 log_block("WORLD", f"discovered {len(tools)} tools", tool_names)
                                 self._capture("world:tools_list", {"run_id": run_id, "count": len(tools), "tools": tools})
+                                from .registry import load_registries
+                                live_bundle = load_registries(self.settings, verify_evidence_files=False)
                                 # Sim Hours Market Week owner brief allows direct standard list-price orders (exceptions/discounts/small-companies still wait).
                                 # Pass require_pilot_approval=True (the LiveOperatorEngine default) to enforce owner.yaml R7 on all paid pilots.
-                                engine = LiveOperatorEngine(run_id=run_id, wc=wc, memory=self.memory, start_args=args, require_pilot_approval=False)
+                                engine = LiveOperatorEngine(run_id=run_id, wc=wc, memory=self.memory, start_args=args, require_pilot_approval=False, bundle=live_bundle)
                                 from .llm import LLMGateway
                                 engine.llm = LLMGateway(self.settings)
                                 engine.discover_world(tool_names)

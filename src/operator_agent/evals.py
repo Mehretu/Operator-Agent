@@ -23,7 +23,7 @@ from .tracer import TraceLogger
 def _make_runtime(settings: Settings, sub: str):
     work = settings.state_dir / "eval_runs" / sub
     work.mkdir(parents=True, exist_ok=True)
-    for fn in ("cp.db", "mem.db", "idem.db", "trace.jsonl", "ks.json"):
+    for fn in ("cp.db", "mem.db", "idem.db", "mail.db", "delivery.db", "trace.jsonl", "ks.json"):
         p = work / fn
         if p.exists():
             p.unlink()
@@ -33,8 +33,8 @@ def _make_runtime(settings: Settings, sub: str):
     ks = KillSwitch(work / "ks.json")
     tracer = TraceLogger(work / "trace.jsonl")
     llm = LLMGateway(settings)
-    mail = MailSandbox()
-    delivery = SandboxDeliveryChannel()
+    mail = MailSandbox(db_path=work / "mail.db")
+    delivery = SandboxDeliveryChannel(db_path=work / "delivery.db")
     rt = OperatorRuntime(
         bundle=bundle, memory=mem, idempotency=idem, kill_switch=ks, tracer=tracer,
         llm=llm, mail=mail, delivery=delivery, checkpoint_db=work / "cp.db",
@@ -43,6 +43,8 @@ def _make_runtime(settings: Settings, sub: str):
 
 
 def _close_all(mem: MemoryStore, idem: IdempotencyLedger, rt: OperatorRuntime) -> None:
+    rt.mail.close()
+    rt.delivery.close()
     rt.close()
     mem.close()
     idem.close()

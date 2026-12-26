@@ -349,3 +349,13 @@
   - `src/operator_agent/live_engine.py` & `src/operator_agent/server.py`: Persisted `_deferred_orders`, `_deferred_bookings`, `_deferred_approvals`, `_pending_pilot_orders`, and `pending_approvals` in SQLite `MemoryStore` across restarts (`_save_queues()` / `_load_queues()`); defaulted `LiveOperatorEngine(..., require_pilot_approval=True)` (fail-closed matching `owner.yaml` `R7`), while `server.py` explicitly passes `require_pilot_approval=False` only for the Sim Hours Market Week owner brief.
   - `tests/test_operator_agent.py` & `tests/test_live_engine.py`: Added `test_context_builder_uses_live_business_memory_for_lead_and_pilot_price`, asserted `lead` → `delegate_to_specialist` covers all 4 specialists in `traces/sales_week.jsonl`, and added `test_live_engine_default_r7_and_persisted_queue_restart` (`16 passed`).
   - Regenerated `traces/sales_week.jsonl`, `memory/week_*.json`, `evals/`, `RESULTS.md`, `AUTONOMY.md`, `FAILURES.md`, `OFFER.md`, and `RULES.md`.
+
+---
+
+## 25. Durable External Reconciliation & Direct `policy.decide_tier()` Sharing (`75 →` Target `90–100`)
+- **Trigger:** Graded rubric review (`75/100`: `Architecture 5/5`, `Context 5/5`, `Cost & Claims 5/5`, `Memory 3/5`, `Validation 3/5`, `Control & Truth 3/5`, `Decisions & Reasoning 3/5`).
+- **What Changed:**
+  - `src/operator_agent/delivery_channel.py`, `src/operator_agent/evals.py`, `src/operator_agent/simulator.py`: Added optional SQLite WAL persistence (`db_path`) to both `SandboxDeliveryChannel` (`pilot_orders`) and `MailSandbox` (`sent_messages`) so `in_flight` crash reconciliation queries durable disk state across true instance restarts instead of in-memory dicts alone.
+  - `tests/test_operator_agent.py`: Added `test_true_process_restart_reconciles_in_flight_order_against_sqlite` closing every handle mid-crash, reopening brand-new instances strictly from disk, resuming from `SqliteSaver`, asserting `reconciled_existing_effect` and `submit_calls == 1`.
+  - `src/operator_agent/live_engine.py`, `src/operator_agent/server.py`, `tests/test_live_engine.py`: Wired `bundle: RegistryBundle` into `LiveOperatorEngine` and invoked `policy.decide_tier()` directly for `submit_pilot_order` (`R7`) gating instead of duplicating the check separately.
+  - `CLAIMS.md`: Updated test count (`17/17`) and reflected exact shared `policy.decide_tier()` scope.
