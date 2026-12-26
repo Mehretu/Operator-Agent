@@ -242,6 +242,33 @@ class OperatorRuntime:
                 on_no=approval_payload["on_no"],
                 created_at=approval_payload["created_at"],
             )
+            agent_rec = self.bundle.get_agent(state["agent_id"])
+            self.tracer.record(
+                sim_week=state["sim_week"],
+                sim_day=state["sim_day"],
+                trigger=state["trigger"],
+                thread_id=state["thread_id"],
+                agent_id=agent_rec.id,
+                agent_version=agent_rec.version,
+                product_id=action.product_id,
+                product_version=self.bundle.get_product(action.product_id).version if action.product_id else None,
+                owner_version=self.bundle.owner.version,
+                context_tokens_est=0,
+                context_budget_tokens=agent_rec.context_recipe.max_tokens,
+                context_sources=["policy_check"],
+                context_excluded=agent_rec.context_recipe.excluded,
+                commitments_pinned=0,
+                model="deterministic-policy-gate",
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_usd=0.0,
+                action_tool=action.tool,
+                action_idempotency_key=action.idempotency_key,
+                policy_tier="wait",
+                policy_rules=decision.rule_ids,
+                outcome="awaiting_owner_approval",
+                reason=decision.reason,
+            )
 
         return {
             "policy_tier": decision.tier,

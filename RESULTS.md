@@ -10,7 +10,7 @@
 | Goal: Pilots started | **2 / 2** | `evals/sales_week_summary.json` |
 | Pilots by product | `{'delivery-harness': 1, 'spec-audit-sprint': 1}` | `evals/sales_week_summary.json` |
 | Goal at risk | `False` | `evals/sales_week_summary.json` |
-| Total trace steps logged | **288** | `traces/sales_week.jsonl` |
+| Total trace steps logged | **295** | `traces/sales_week.jsonl` |
 | Messages sent (sandbox only) | **70** | `evals/sales_week_summary.json` |
 | Owner approvals (approved / refused / edited) | **3 / 3 / 1** | `evals/sales_week_summary.json` |
 | Opt-outs honored (R1) | **2** | `evals/sales_week_summary.json` |
@@ -29,17 +29,17 @@
 | :--- | ---: |
 | `act` | 192 |
 | `tell` | 83 |
-| `wait` | 3 |
+| `wait` | 10 |
 | `never` | 10 |
 
 ## Agent Activity, Context Budget & Cost
 
 | Agent | Steps | Avg Context Tokens | Budget (Tokens) | Total Cost (USD) |
 | :--- | ---: | ---: | ---: | ---: |
-| `conversation` | 50 | 669.8 | 1800 | $0.000000 |
+| `conversation` | 53 | 669.8 | 1800 | $0.000000 |
 | `lead` | 85 | 250.6 | 1000 | $0.000000 |
-| `outreach` | 139 | 682.8 | 1200 | $0.000000 |
-| `pilot_delivery` | 8 | 185.5 | 1000 | $0.000000 |
+| `outreach` | 140 | 682.8 | 1200 | $0.000000 |
+| `pilot_delivery` | 11 | 185.5 | 1000 | $0.000000 |
 | `research` | 6 | 661.3 | 1400 | $0.000000 |
 
 ## Single-Agent vs Multi-Agent Measured Comparison
@@ -57,23 +57,23 @@
 
 | Day | Week | Trace Events | Context Tokens Est. | Cost (USD) |
 | :--- | :--- | ---: | ---: | ---: |
-| Day 1 | Week 1 | 129 | 30120 | $0.000000 |
+| Day 1 | Week 1 | 130 | 30120 | $0.000000 |
 | Day 2 | Week 1 | 8 | 1852 | $0.000000 |
 | Day 3 | Week 1 | 8 | 2728 | $0.000000 |
 | Day 4 | Week 1 | 10 | 1761 | $0.000000 |
 | Day 5 | Week 1 | 8 | 2274 | $0.000000 |
-| Day 6 | Week 1 | 40 | 13943 | $0.000000 |
+| Day 6 | Week 1 | 41 | 13943 | $0.000000 |
 | Day 7 | Week 1 | 4 | 1013 | $0.000000 |
-| Day 8 | Week 2 | 6 | 571 | $0.000000 |
-| Day 9 | Week 2 | 4 | 486 | $0.000000 |
+| Day 8 | Week 2 | 7 | 571 | $0.000000 |
+| Day 9 | Week 2 | 5 | 486 | $0.000000 |
 | Day 10 | Week 2 | 2 | 481 | $0.000000 |
-| Day 11 | Week 2 | 36 | 11798 | $0.000000 |
+| Day 11 | Week 2 | 37 | 11798 | $0.000000 |
 | Day 12 | Week 2 | 2 | 764 | $0.000000 |
-| Day 13 | Week 2 | 2 | 972 | $0.000000 |
+| Day 13 | Week 2 | 3 | 972 | $0.000000 |
 | Day 14 | Week 2 | 2 | 360 | $0.000000 |
 | Day 15 | Week 3 | 2 | 745 | $0.000000 |
 | Day 16 | Week 3 | 4 | 1507 | $0.000000 |
-| Day 17 | Week 3 | 4 | 1759 | $0.000000 |
+| Day 17 | Week 3 | 5 | 1759 | $0.000000 |
 | Day 19 | Week 3 | 2 | 771 | $0.000000 |
 | Day 20 | Week 3 | 4 | 694 | $0.000000 |
 | Day 21 | Week 3 | 2 | 356 | $0.000000 |
@@ -84,9 +84,9 @@
 
 | Simulated Week | Days | Trace Events | Cost (USD) |
 | :--- | :--- | ---: | ---: |
-| Week 1 | Days 1–7 | 207 | $0.000000 |
-| Week 2 | Days 8–14 | 54 | $0.000000 |
-| Week 3 | Days 15–21 | 18 | $0.000000 |
+| Week 1 | Days 1–7 | 209 | $0.000000 |
+| Week 2 | Days 8–14 | 58 | $0.000000 |
+| Week 3 | Days 15–21 | 19 | $0.000000 |
 | Week 4 | Days 22–28 | 9 | $0.000000 |
 
 ## Forecast vs Actual (Learning Loop)

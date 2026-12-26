@@ -359,3 +359,12 @@
   - `tests/test_operator_agent.py`: Added `test_true_process_restart_reconciles_in_flight_order_against_sqlite` closing every handle mid-crash, reopening brand-new instances strictly from disk, resuming from `SqliteSaver`, asserting `reconciled_existing_effect` and `submit_calls == 1`.
   - `src/operator_agent/live_engine.py`, `src/operator_agent/server.py`, `tests/test_live_engine.py`: Wired `bundle: RegistryBundle` into `LiveOperatorEngine` and invoked `policy.decide_tier()` directly for `submit_pilot_order` (`R7`) gating instead of duplicating the check separately.
   - `CLAIMS.md`: Updated test count (`17/17`) and reflected exact shared `policy.decide_tier()` scope.
+
+---
+
+## 26. Trace Backing for Every `AUTONOMY.md` Row Including `R6` Wait (`85 →` Target `95–100`)
+- **Trigger:** Graded rubric review (`85/100`: `Architecture 5/5`, `Memory 5/5`, `Validation 5/5`, `Decisions & Reasoning 5/5`, `Context 3/5` [not asked on retake], `Control & Truth 3/5` [`R6` row in `AUTONOMY.md` cited an eval file instead of a `trace_id`], `Cost & Claims 3/5` [speech-to-text transcribed `$0.000033` as `0.00033`]).
+- **What Changed:**
+  - `src/operator_agent/graph.py`: Record a `policy_tier="wait"`, `outcome="awaiting_owner_approval"` trace entry inside `_node_policy_check()` whenever an action pauses for owner approval (`interrupt()`).
+  - `src/operator_agent/reports.py`: Replaced the hardcoded `evals/eval_results_v2.json` fallback on the `R6` `wait` row in `AUTONOMY.md` with `_find_trace(lambda e: 'R6' in e.policy_rules and e.policy_tier == 'wait')`.
+  - Regenerated `traces/sales_week.jsonl`, `RESULTS.md`, `AUTONOMY.md`, `memory/week_*.json`, and `evals/sales_week_summary.json`.

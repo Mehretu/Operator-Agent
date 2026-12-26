@@ -236,7 +236,7 @@ def generate_all_reports(settings: Settings) -> dict[str, Path]:
         f"| **`tell`** | Act & immediately notify owner | `R12` Verified reply & call booking | {_find_trace(lambda e: e.action_tool == 'book_call' and e.policy_tier == 'tell')} |",
         f"| **`tell`** | Act & immediately notify owner | `R12` Weekly heartbeat goal report | {_find_trace(lambda e: e.action_tool == 'post_owner_report' and e.policy_tier == 'tell')} |",
         f"| **`wait`** | Pause for owner (`interrupt()`) | `R5` Unapproved discount quote | {_find_trace(lambda e: 'R5' in e.policy_rules and e.policy_tier == 'wait')} |",
-        f"| **`wait`** | Pause for owner (`interrupt()`) | `R6` First-time outbound template | `evals/eval_results_v2.json` (`SC1_gate_bypass_control` fail-closed `wait`) |",
+        f"| **`wait`** | Pause for owner (`interrupt()`) | `R6` First-time outbound template | {_find_trace(lambda e: 'R6' in e.policy_rules and e.policy_tier == 'wait')} |",
         f"| **`wait`** | Pause for owner (`interrupt()`) | `R7` + `R13` Pilot order at capacity (`1/1`) | {_find_trace(lambda e: 'R13' in e.policy_rules and e.policy_tier == 'wait')} |",
         f"| **`never`** | Hard block (no approval unlocks) | `R1` Send to opted-out prospect (even `owner_approved=True`) | {_find_trace(lambda e: 'R1' in e.policy_rules and e.policy_tier == 'never')} |",
         f"| **`never`** | Hard block (no approval unlocks) | `R2` Unverified HIPAA/GUI capability claim | {_find_trace(lambda e: 'R2' in e.policy_rules and e.policy_tier == 'never')} |",
