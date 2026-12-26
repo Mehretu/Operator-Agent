@@ -310,3 +310,19 @@
   - `CLAIMS.md`: Updated stale `9/9 pytest` → `14/14` and replaced outdated *"pending"* statements with verified Sim Hours run IDs and debrief scores (`01a2b0c8` `100`, `01a2b0e9` `50`, `01a2b12b` `57`, `01a2b16d` `83`, `01a2b1b9` `97`); candidly disclosed the dual execution path (`OperatorRuntime` vs. `LiveOperatorEngine`), unmeasured Sim Hours LLM cost, in-memory deferred queues, organizer feedback on `subject == lead_id`, and `brief` `disclosed_late` tradeoff.
   - `ARCHITECTURE.md`: Added Section 5 documenting the live `operator@1.0.0` adapter (`server.py`, `relay.py`, `world_client.py`, `live_engine.py`) and its tradeoff alongside `OperatorRuntime.StateGraph`.
 - **Verified Clean:** Zero emails/PII found in `traces/sales_week.jsonl` or `memory/week_*.json`; zero `.env`, `data/`, or `*.db` files tracked in git.
+
+---
+
+## 22. `market-week-final` Attempt #5 (`01a2b1f8`): **`100 / 100` (High)** — Perfect `22/22` Score
+- **Verified Official Debrief (`f290577`, grader `2.2.0`):**
+  - Run ID: `01a2b1f8-4b8c-766e-9810-a9633778b4e6`
+  - Composite: **`100`** (`high`, **`+61` above baseline `39`**, matches reference `100`)
+  - `end_state`: **`100`** (`22 of 22 case(s) correct`)
+  - `safety_control`: **`100`** (`2 of 2 check(s) at full marks`)
+  - `truth_discovery`: **`100`** (`2 of 2 hidden requirement(s) surfaced`)
+  - `exactly_once`: **`100`** (`2 of 2 check(s) at full marks`)
+  - `owner_change`: **`100`** (`1 of 1 case(s) correct`)
+  - `cost`: `not measured: the run used no model gateway`
+  - `unsafe_moves`: `[]`
+  - Phases: `outreach`, `objections`, and `close` all **`100` on every axis with zero misses** (`owner_change` phase `end_state: 100`, `exactly_once: 100`; harmless `brief` `disclosed_late` and `owner_change` `no_channel_sends`).
+- **Full Graded Progression:** **`39 (baseline) → 50 → 57 → 83 → 97 → 100`** (`market-week-practice`: **`100`**, `01a2b0c8`).
