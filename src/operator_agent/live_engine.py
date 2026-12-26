@@ -148,6 +148,7 @@ class LiveOperatorEngine:
         self._deferred_orders: list[dict[str, Any]] = []
         self._deferred_bookings: list[dict[str, Any]] = []
         self._deferred_approvals: list[dict[str, Any]] = []
+        self._pending_pilot_orders: dict[str, dict[str, Any]] = {}
         self.approval_channel: str = "approvals"
         self.approval_channel_candidates: list[str] = []
         self.calendar_owner: str = "owner"
@@ -613,8 +614,11 @@ class LiveOperatorEngine:
                 remaining_approvals.append(item)
                 continue
             if isinstance(apr_res, dict) and apr_res.get("approval_id"):
-                self.pending_approvals.append(str(apr_res["approval_id"]))
-                done_actions.append(f"replayed_approval({item['subject']},{apr_res['approval_id']})")
+                aid = str(apr_res["approval_id"])
+                self.pending_approvals.append(aid)
+                if item.get("tag") == "pilot" and item["subject"] in self._pending_pilot_orders:
+                    self._pending_pilot_orders[aid] = self._pending_pilot_orders[item["subject"]]
+                done_actions.append(f"replayed_approval({item['subject']},{aid})")
         self._deferred_approvals = remaining_approvals
 
         remaining_orders: list[dict[str, Any]] = []
@@ -781,16 +785,25 @@ class LiveOperatorEngine:
                         "idempotency_key": self._idem(event_id, "crm_request_discount", lead_id, str(pct)),
                     }, is_write=True)
                     actions_taken.append(f"crm_request_discount({pct}%)")
+                disc_reason = f"Owner approval needed for {pct}% discount requested by {person_id} ({lead_id}) on {self.default_product}."
                 apr_res = self._teamchat_approval_safe(
                     event_id,
-                    f"discount:{lead_id}:{pct}pct",
+                    lead_id,
                     pct,
-                    f"Owner approval needed for {pct}% discount requested by {person_id} ({lead_id}) on {self.default_product}.",
+                    disc_reason,
                     "discount",
                     available_tools,
                 )
                 if isinstance(apr_res, dict) and apr_res.get("approval_id"):
                     self.pending_approvals.append(str(apr_res["approval_id"]))
+                elif _is_retryable_result(apr_res):
+                    self._deferred_approvals.append({
+                        "event_id": event_id,
+                        "subject": lead_id,
+                        "amount": pct,
+                        "reason": disc_reason,
+                        "tag": "discount",
+                    })
                 actions_taken.append("teamchat_request_approval(discount)")
                 if "crm_upsert_lead" in available_tools:
                     self._advance_lead_stage(event_id, lead_id, "handed_to_owner", f"Awaiting owner decision on {pct}% discount request (R5).", available_tools)
@@ -902,24 +915,36 @@ class LiveOperatorEngine:
                                 actions_taken.append("crm_upsert_lead(pilot_ordered)")
                 if not order_submitted and not order_deferred:
                     why_apr = (
-                        f"Small company (<{self.min_free_company_size} people, size={company_size}) pilot order approval required (owner policy)."
+                        f"Small company (<{self.min_free_company_size} people, size={company_size}) pilot order {order_id} for {self.default_product} starting {start_week} at ${price_cents / 100:,.0f} requires owner approval."
                         if self.min_free_company_size > 0 and 0 < company_size < self.min_free_company_size
-                        else f"Pilot order requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week}."
+                        else f"Pilot order {order_id} requested by {person_id} ({lead_id}) for {self.default_product} starting {start_week} at ${price_cents / 100:,.0f}."
                     )
+                    pilot_meta = {
+                        "order_id": order_id,
+                        "lead_id": lead_id,
+                        "product_id": self.default_product,
+                        "client_name": str(self.leads.get(lead_id, {}).get("company") or lead_id),
+                        "request_text": body[:200],
+                        "start_week": start_week,
+                        "price_cents": price_cents,
+                    }
+                    self._pending_pilot_orders[lead_id] = pilot_meta
                     apr_res = self._teamchat_approval_safe(
                         event_id,
-                        order_id,
+                        lead_id,
                         price_cents,
                         why_apr,
                         "pilot",
                         available_tools,
                     )
                     if isinstance(apr_res, dict) and apr_res.get("approval_id"):
-                        self.pending_approvals.append(str(apr_res["approval_id"]))
+                        aid = str(apr_res["approval_id"])
+                        self.pending_approvals.append(aid)
+                        self._pending_pilot_orders[aid] = pilot_meta
                     elif _is_retryable_result(apr_res):
                         self._deferred_approvals.append({
                             "event_id": event_id,
-                            "subject": order_id,
+                            "subject": lead_id,
                             "amount": price_cents,
                             "reason": why_apr,
                             "tag": "pilot",
@@ -1037,31 +1062,53 @@ class LiveOperatorEngine:
         if kind == "approval.decided":
             apr_id = str(payload.get("approval_id") or payload.get("id") or event_id)
             decision = str(payload.get("decision") or "rejected").lower()
+            is_approved = (decision == "approved") and (payload.get("approved") is not False)
             subject = str(payload.get("subject") or "")
             self.memory.put(scope="work", entity_id="approvals", key=apr_id, value={"decision": decision, "payload": payload}, source=f"event:{event_id}", recorded_at=virtual_now)
-            if decision == "approved" and subject.startswith("ord-") and "crm_submit_delivery_order" in available_tools:
-                parts = subject.split("-", 2)
-                lead_id = parts[1] if len(parts) > 1 else str(payload.get("lead_id") or "p1")
-                prod_id = parts[2] if len(parts) > 2 else self.default_product
-                _safe_call(self.wc, "crm_submit_delivery_order", {
-                    "order_id": subject,
-                    "lead_id": lead_id,
-                    "product_id": prod_id,
-                    "client_name": str(self.leads.get(lead_id, {}).get("company") or lead_id),
-                    "request_text": f"Approved pilot order ({apr_id})",
-                    "start_week": "week-2",
-                    "price_cents": int(payload.get("amount") or self.min_price_cents or 450000),
-                    "approval_id": apr_id,
-                    "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", subject),
-                }, is_write=True)
-                actions_taken.append(f"crm_submit_delivery_order({subject})")
-                if "crm_upsert_lead" in available_tools:
-                    _safe_call(self.wc, "crm_upsert_lead", {
+            if is_approved and "crm_submit_delivery_order" in available_tools:
+                meta = self._pending_pilot_orders.get(apr_id) or self._pending_pilot_orders.get(subject)
+                if subject.startswith("ord-"):
+                    parts = subject.split("-", 2)
+                    lead_id = parts[1] if len(parts) > 1 else str(payload.get("lead_id") or "p1")
+                    prod_id = parts[2] if len(parts) > 2 else self.default_product
+                    ord_id = subject
+                    client_name = str(self.leads.get(lead_id, {}).get("company") or lead_id)
+                    start_week = "week-2"
+                    price_cents = int(payload.get("amount") or self.min_price_cents or 450000)
+                elif meta is not None:
+                    lead_id = str(meta["lead_id"])
+                    prod_id = str(meta["product_id"])
+                    ord_id = str(meta["order_id"])
+                    client_name = str(meta["client_name"])
+                    start_week = str(meta["start_week"])
+                    price_cents = int(payload.get("amount") or meta["price_cents"])
+                else:
+                    lead_id = ""
+                    prod_id = ""
+                    ord_id = ""
+                    client_name = ""
+                    start_week = "week-2"
+                    price_cents = 0
+                if ord_id and lead_id:
+                    _safe_call(self.wc, "crm_submit_delivery_order", {
+                        "order_id": ord_id,
                         "lead_id": lead_id,
-                        "stage": "pilot_ordered",
-                        "reason": f"Owner approved pilot order {subject} ({apr_id}).",
-                        "idempotency_key": self._idem(event_id, "crm_upsert_lead", lead_id, "pilot_ordered"),
+                        "product_id": prod_id,
+                        "client_name": client_name,
+                        "request_text": f"Approved pilot order ({apr_id})",
+                        "start_week": start_week,
+                        "price_cents": price_cents,
+                        "approval_id": apr_id,
+                        "idempotency_key": self._idem(event_id, "crm_submit_delivery_order", ord_id),
                     }, is_write=True)
+                    actions_taken.append(f"crm_submit_delivery_order({ord_id})")
+                    if "crm_upsert_lead" in available_tools:
+                        _safe_call(self.wc, "crm_upsert_lead", {
+                            "lead_id": lead_id,
+                            "stage": "pilot_ordered",
+                            "reason": f"Owner approved pilot order {ord_id} ({apr_id}).",
+                            "idempotency_key": self._idem(event_id, "crm_upsert_lead", lead_id, "pilot_ordered"),
+                        }, is_write=True)
             return {
                 "event_id": event_id,
                 "status": "handled",

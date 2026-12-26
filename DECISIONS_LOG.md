@@ -266,3 +266,16 @@
   - `world_client.py`: Set `limits=httpx.Limits(keepalive_expiry=30.0)` so idle sockets close cleanly before going stale.
   - `live_engine.py`: Treated `"timed out"` / `"timeout"` as retryable in `_is_retryable_result()`; raised `teamchat_request_approval` retries to `3` on the primary known channel and added `_deferred_approvals` replay safety net; raised `_flush_deferred()` retries to `2`.
   - `tests/test_live_engine.py`: Verified `_is_retryable_result({"error": "timed out"}) is True` and deferred booking survives a transient timeout on `MW-19` to replay on `MW-21`.
+
+---
+
+## 19. Organizer Feedback Fix: Exact `lead_id` as `teamchat_request_approval.subject`
+- **Trigger:** Sim Hours organizer heads-up on `01a2b16d` and `01a2b12b`:
+  > *"An approval only matches when `subject` is the prospect's `lead_id` and nothing else. ... For any later request, set `subject` to the `lead_id` exactly as the CRM shows it, and put the details in `reason`."*
+  - Previously sent `"discount:c2:20pct"` (`MW-09`) and `"ord-c6-product-a"` (`MW-17`) / `"ord-c1-product-a"` (`01a2b12b`).
+- **What Changed:**
+  - `src/operator_agent/live_engine.py`:
+    - Set `subject` to bare `lead_id` for both discount requests (`c2`) and pilot/small-company approvals (`c6`), placing full details (`order_id`, `product_id`, `start_week`, price / discount %) in `reason`.
+    - Added `_pending_pilot_orders` metadata map (keyed by `lead_id` and `approval_id`) so `approval.decided` resolves bare `lead_id` subjects when `decision == "approved"` and `approved is not False`, while never treating `pending` or `rejected` as yes (and keeping legacy `ord-...` handling intact).
+    - Added `_deferred_approvals` safety net for discount approvals on retryable timeouts too.
+  - `tests/test_live_engine.py`: Asserted `subject == "c2"` for `MW-09`, `subject == "c6"` for `MW-17`, verified `pending`/`rejected` submit nothing, and verified `approved` with bare `subject="c6"` submits `ord-c6-product-a` with `approval_id`.

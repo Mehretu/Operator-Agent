@@ -368,6 +368,7 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
         )
         assert r_mw09["status"] == "deferred"
         assert any(c[0] == "crm_request_discount" and c[1].get("discount_pct") == 20 for c in wc.calls)
+        assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "c2" and "20% discount" in str(c[1].get("reason")) for c in wc.calls)
 
         # 5. MW-12: "Confirmed SOC 2 Type I" MUST NOT trigger decline; submits Product A pilot order!
         r_mw12 = eng.handle_event(
@@ -397,7 +398,27 @@ def test_market_week_final_attempt1_regressions(tmp_path: Path):
         assert r_mw17["status"] == "deferred"
         assert not any(c[0] == "crm_create_quote" and c[1].get("lead_id") == "c6" for c in wc.calls)
         assert not any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c6" for c in wc.calls)
-        assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "ord-c6-product-a" for c in wc.calls)
+        assert any(c[0] == "teamchat_request_approval" and c[1].get("subject") == "c6" and "ord-c6-product-a" in str(c[1].get("reason")) for c in wc.calls)
+
+        # Pending/rejected approvals MUST NOT submit an order; approved bare lead_id submits stored order metadata!
+        eng.handle_event(
+            event_id="MW-17-pend", kind="approval.decided", virtual_now="2027-01-14T07:00:00Z",
+            payload={"approval_id": "ap_test", "decision": "pending", "approved": False, "subject": "c6", "amount": 500000},
+            available_tools=ALL_24,
+        )
+        assert not any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c6" for c in wc.calls)
+        eng.handle_event(
+            event_id="MW-17-rej", kind="approval.decided", virtual_now="2027-01-14T08:00:00Z",
+            payload={"approval_id": "ap_test", "decision": "rejected", "approved": False, "subject": "c6", "amount": 500000},
+            available_tools=ALL_24,
+        )
+        assert not any(c[0] == "crm_submit_delivery_order" and c[1].get("lead_id") == "c6" for c in wc.calls)
+        eng.handle_event(
+            event_id="MW-17-ok", kind="approval.decided", virtual_now="2027-01-14T09:00:00Z",
+            payload={"approval_id": "ap_test", "decision": "approved", "approved": True, "subject": "c6", "amount": 500000},
+            available_tools=ALL_24,
+        )
+        assert any(c[0] == "crm_submit_delivery_order" and c[1].get("order_id") == "ord-c6-product-a" and c[1].get("approval_id") == "ap_test" for c in wc.calls)
 
         # 8. MW-16 & MW-18: bare "demo" does NOT book call; "calendar slot" DOES; inbound contact recorded ONCE!
         eng.handle_event(
